@@ -15,12 +15,12 @@ class JikanClient:
 
     @with_retry(max_retries=2, base_delay=1.0)
     async def search_manga(self, title: str) -> dict:
-        """Search for a manga by title, returning the first match."""
+        """Search for manga candidates so callers can verify title identity."""
         response = await self.client.get(
             "/manga",
             params={
                 "q": title,
-                "limit": 1,
+                "limit": 5,
             },
         )
         response.raise_for_status()

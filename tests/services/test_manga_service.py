@@ -1,6 +1,8 @@
+import asyncio
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, call, patch
 
+from app.core.cache import SimpleCache
 from app.core.config import settings
 from app.core.manga_tags import GENRE_TAG_UUIDS
 from app.services.manga_service import MangaService
@@ -926,6 +928,7 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         """Create mock clients and service instance for get_by_id age-gating tests."""
         self.client = MagicMock()
         self.client.get_manga = AsyncMock()
+        self.client.get_statistics = AsyncMock(return_value={"statistics": {}})
         self.jikan = MagicMock()
         self.cache = MagicMock()
         self.cache.get.return_value = None
@@ -1003,33 +1006,36 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         self.assertIsNotNone(result)
         self.assertEqual(result["id"], "1")
 
-    async def test_get_by_id_jikan_does_not_overwrite_content_rating(self) -> None:
-        """contentRating is never overwritten by Jikan (age-gating field)."""
-        raw_item = _raw_mangadex_item("1", "safe", None)
+    async def test_get_by_id_jikan_does_not_overwrite_authorization_fields(
+        self,
+    ) -> None:
+        """MangaDex content rating and demographic remain authoritative."""
+        raw_item = _raw_mangadex_item("1", "safe")
         self.client.get_manga.return_value = {"data": raw_item}
-        self.jikan.search_manga = AsyncMock(return_value={"data": [{}]})
+        self.jikan.search_manga = AsyncMock(
+            return_value={"data": [{"mal_id": 100, "title": "Manga 1"}]}
+        )
 
         with (
             patch.object(settings, "enable_jikan_enrichment", True),
             patch(
                 "app.services.manga_service.map_jikan_detail",
-                return_value={"demographic": "shounen", "contentRating": "erotica"},
+                return_value={"demographic": "seinen", "contentRating": "erotica"},
             ),
         ):
             result = await self.service.get_by_id("1", user_age=18)
 
-        # demographic IS now filled by Jikan (no longer excluded)
         self.assertEqual(result["demographic"], "shounen")
-        # contentRating stays protected — never overwritten
         self.assertEqual(result["contentRating"], "safe")
 
     async def test_get_by_id_jikan_uses_mal_id_when_available(self) -> None:
         """With malId present, enrichment calls get_manga_by_id (not search_manga)."""
-        raw_item = _raw_mangadex_item("1", "safe", None, mal_id=12345)
+        raw_item = _raw_mangadex_item("1", "safe", "shounen", mal_id=12345)
         self.client.get_manga.return_value = {"data": raw_item}
         self.jikan.get_manga_by_id = AsyncMock(
             return_value={
                 "data": {
+                    "mal_id": 12345,
                     "synopsis": "Jikan synopsis",
                     "demographics": [{"name": "Seinen"}],
                     "chapters": 42,
@@ -1046,7 +1052,7 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         # Jikan data fills gaps
         self.assertEqual(result.get("malId"), 12345)
         self.assertEqual(result.get("description"), "Jikan synopsis")
-        self.assertEqual(result.get("demographic"), "seinen")
+        self.assertEqual(result.get("demographic"), "shounen")
         self.assertEqual(result.get("chapters"), 42)
 
     async def test_get_by_id_jikan_falls_back_to_search_without_mal_id(self) -> None:
@@ -1057,8 +1063,10 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
             return_value={
                 "data": [
                     {
+                        "mal_id": 100,
+                        "title": "Manga 1",
                         "synopsis": "Fallback synopsis",
-                        "demographics": [{"name": "Shounen"}],
+                        "demographics": [{"name": "Seinen"}],
                         "chapters": 24,
                     }
                 ]
@@ -1074,6 +1082,346 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.get("description"), "Fallback synopsis")
         self.assertEqual(result.get("demographic"), "shounen")
         self.assertEqual(result.get("chapters"), 24)
+
+    async def test_get_by_id_does_not_enrich_from_multiple_exact_title_candidates(
+        self,
+    ) -> None:
+        raw_item = _raw_mangadex_item("1", "safe")
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga = AsyncMock(
+            return_value={
+                "data": [
+                    {"title": "Manga 1", "synopsis": "Candidate one"},
+                    {"title": "Manga 1", "synopsis": "Candidate two"},
+                ]
+            }
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(result["description"])
+
+    async def test_get_by_id_ignores_jikan_data_with_mismatched_mal_id(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.get_manga_by_id = AsyncMock(
+            return_value={"data": {"mal_id": 54321, "synopsis": "Wrong series"}}
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(result["description"])
+
+    async def test_get_by_id_ignores_malformed_jikan_search_payload(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe")
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga = AsyncMock(return_value={"data": [None, "bad"]})
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(result["description"])
+
+    def test_title_matching_preserves_unicode_scripts(self) -> None:
+        cases = (
+            ("進撃の巨人", "進撃の巨人"),
+            ("나 혼자만 레벨업", "나 혼자만 레벨업"),
+            ("鬼灭之刃", "鬼灭之刃"),
+            ("Ｂｅｒｓｅｒｋ", "Berserk"),
+        )
+
+        for manga_title, jikan_title in cases:
+            with self.subTest(manga_title=manga_title):
+                self.assertTrue(
+                    MangaService._titles_match(manga_title, {"title": jikan_title})
+                )
+
+
+class TestGetByIdCacheSeparation(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.client = MagicMock()
+        self.client.get_manga = AsyncMock()
+        self.client.get_statistics = AsyncMock(return_value={"statistics": {}})
+        self.jikan = MagicMock()
+        self.jikan.search_manga = AsyncMock()
+        self.jikan.get_manga_by_id = AsyncMock()
+        self.cache = SimpleCache(ttl_seconds=60)
+        self.service = MangaService(self.client, self.jikan, self.cache)
+
+    async def test_base_cache_is_reused_across_skipped_and_enriched_lookups(
+        self,
+    ) -> None:
+        raw_item = _raw_mangadex_item("1", "safe")
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga.return_value = {
+            "data": [{"mal_id": 100, "title": "Manga 1", "synopsis": "Enriched"}]
+        }
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            base = await self.service.get_by_id("1", user_age=18, skip_enrichment=True)
+            enriched = await self.service.get_by_id("1", user_age=18)
+            base_again = await self.service.get_by_id(
+                "1", user_age=18, skip_enrichment=True
+            )
+
+        self.assertIsNone(base["description"])
+        self.assertEqual(enriched["description"], "Enriched")
+        self.assertIsNone(base_again["description"])
+        self.client.get_manga.assert_awaited_once_with("1")
+        self.jikan.search_manga.assert_awaited_once_with("Manga 1")
+
+    async def test_disabled_enrichment_reuses_base_and_never_calls_provider(
+        self,
+    ) -> None:
+        self.client.get_manga.return_value = {"data": _raw_mangadex_item("1", "safe")}
+
+        with patch.object(settings, "enable_jikan_enrichment", False):
+            first = await self.service.get_by_id("1", user_age=18)
+            second = await self.service.get_by_id("1", user_age=18)
+
+        self.assertEqual(first, second)
+        self.client.get_manga.assert_awaited_once_with("1")
+        self.jikan.search_manga.assert_not_awaited()
+        self.jikan.get_manga_by_id.assert_not_awaited()
+
+    async def test_failed_enrichment_reuses_base_for_later_retry(self) -> None:
+        self.client.get_manga.return_value = {
+            "data": _raw_mangadex_item("1", "safe", mal_id=12345)
+        }
+        self.jikan.get_manga_by_id = AsyncMock(
+            side_effect=[
+                ConnectionError("provider unavailable"),
+                {"data": {"mal_id": 12345, "synopsis": "Recovered"}},
+            ]
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            first = await self.service.get_by_id("1", user_age=18)
+            second = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(first["description"])
+        self.assertEqual(second["description"], "Recovered")
+        self.client.get_manga.assert_awaited_once_with("1")
+        self.jikan.get_manga_by_id.assert_has_awaits([call(12345), call(12345)])
+
+    async def test_invalid_provider_fields_fall_back_without_caching_enrichment(
+        self,
+    ) -> None:
+        invalid_provider_data = (
+            {"synopsis": 42},
+            {"chapters": "many"},
+            {"authors": [{"name": 42}]},
+            {"demographics": [None]},
+        )
+
+        for provider_fields in invalid_provider_data:
+            with self.subTest(provider_fields=provider_fields):
+                client = MagicMock()
+                raw_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+                raw_item["attributes"]["description"] = {"en": "Base description"}
+                client.get_manga = AsyncMock(return_value={"data": raw_item})
+                client.get_statistics = AsyncMock(return_value={"statistics": {}})
+                jikan = MagicMock()
+                jikan.get_manga_by_id = AsyncMock(
+                    return_value={"data": {"mal_id": 12345, **provider_fields}}
+                )
+                cache = SimpleCache(ttl_seconds=60)
+                service = MangaService(client, jikan, cache)
+
+                with patch.object(settings, "enable_jikan_enrichment", True):
+                    result = await service.get_by_id("1", user_age=18)
+
+                self.assertEqual(result["description"], "Base description")
+                self.assertIsNone(result["chapters"])
+                self.assertEqual(result["authors"], [])
+                self.assertEqual(result["contentRating"], "safe")
+                self.assertIsNotNone(cache.get("manga:base:1"))
+                self.assertIsNone(cache.get("manga:enriched:1"))
+
+    async def test_malformed_nested_jikan_detail_falls_back_and_retries(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.get_manga_by_id = AsyncMock(
+            side_effect=[
+                {
+                    "data": {
+                        "mal_id": 12345,
+                        "synopsis": "Invalid nested data",
+                        "demographics": [None],
+                    }
+                },
+                {"data": {"mal_id": 12345, "synopsis": "Recovered"}},
+            ]
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            first = await self.service.get_by_id("1", user_age=18)
+            second = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(first["description"])
+        self.assertEqual(second["description"], "Recovered")
+        self.jikan.get_manga_by_id.assert_has_awaits([call(12345), call(12345)])
+
+    async def test_invalid_cached_base_is_refetched_and_validated(self) -> None:
+        cached_base = _make_manga("1", "safe")
+        cached_base["description"] = 42
+        self.cache.set("manga:base:1", cached_base)
+        fresh_item = _raw_mangadex_item("1", "safe")
+        fresh_item["attributes"]["description"] = {"en": "Fresh description"}
+        self.client.get_manga.return_value = {"data": fresh_item}
+
+        with patch.object(settings, "enable_jikan_enrichment", False):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertEqual(result["description"], "Fresh description")
+        self.assertEqual(self.client.get_manga.await_count, 1)
+        self.assertEqual(
+            self.cache.get("manga:base:1")["description"], "Fresh description"
+        )
+
+    async def test_enrichment_cache_rebases_after_base_expiry_or_eviction(self) -> None:
+        for base_loss in ("expiry", "eviction"):
+            with self.subTest(base_loss=base_loss):
+                client = MagicMock()
+                old_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+                new_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+                new_item["attributes"]["title"]["en"] = "Updated Manga"
+                new_item["attributes"]["description"] = {"en": "Fresh base data"}
+                client.get_manga = AsyncMock(
+                    side_effect=[{"data": old_item}, {"data": new_item}]
+                )
+                client.get_statistics = AsyncMock(return_value={"statistics": {}})
+                jikan = MagicMock()
+                jikan.get_manga_by_id = AsyncMock(
+                    side_effect=[
+                        {"data": {"mal_id": 12345, "synopsis": "Old enrichment"}},
+                        ConnectionError("provider unavailable after base refresh"),
+                    ]
+                )
+                cache = SimpleCache(ttl_seconds=60)
+                service = MangaService(client, jikan, cache)
+
+                with patch.object(settings, "enable_jikan_enrichment", True):
+                    first = await service.get_by_id("1", user_age=18)
+                    base_key = "manga:base:1"
+                    if base_loss == "expiry":
+                        _, base_value = cache._store[base_key]
+                        cache._store[base_key] = (0, base_value)
+                    else:
+                        cache._store.pop(base_key)
+                    refreshed = await service.get_by_id("1", user_age=18)
+
+                self.assertEqual(first["description"], "Old enrichment")
+                self.assertEqual(refreshed["title"], "Updated Manga")
+                self.assertEqual(refreshed["description"], "Fresh base data")
+                self.assertEqual(client.get_manga.await_count, 2)
+                self.assertEqual(jikan.get_manga_by_id.await_count, 2)
+
+    async def test_enrichment_does_not_change_base_authorization_decision(self) -> None:
+        raw_item = _raw_mangadex_item("1", "suggestive")
+        raw_item["attributes"]["publicationDemographic"] = "none"
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga.return_value = {
+            "data": [
+                {
+                    "mal_id": 100,
+                    "title": "Manga 1",
+                    "synopsis": "Enriched",
+                    "demographics": [{"name": "Shounen"}],
+                }
+            ]
+        }
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            denied = await self.service.get_by_id("1", user_age=16)
+            allowed = await self.service.get_by_id("1", user_age=18)
+            denied_from_base = await self.service.get_by_id(
+                "1", user_age=16, skip_enrichment=True
+            )
+
+        self.assertIsNone(denied)
+        self.assertEqual(allowed["description"], "Enriched")
+        self.assertIsNone(allowed["demographic"])
+        self.assertIsNone(denied_from_base)
+        self.client.get_manga.assert_awaited_once_with("1")
+
+    async def test_language_variants_have_independent_base_cache_entries(self) -> None:
+        raw_item = {
+            "data": {
+                "id": "1",
+                "attributes": {"title": {"en": "English", "ja": "日本語"}},
+                "relationships": [],
+            }
+        }
+        self.client.get_manga.return_value = raw_item
+
+        with patch.object(settings, "enable_jikan_enrichment", False):
+            english = await self.service.get_by_id("1", user_age=18, language="en")
+            japanese = await self.service.get_by_id("1", user_age=18, language="ja")
+
+        self.assertEqual(english["title"], "English")
+        self.assertEqual(japanese["title"], "日本語")
+        self.client.get_manga.assert_has_awaits([call("1"), call("1")])
+
+    async def test_get_by_id_does_not_apply_ambiguous_search_result(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe")
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga = AsyncMock(
+            return_value={"data": [{"title": "Different Title", "synopsis": "wrong"}]}
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(result["description"])
+
+    async def test_get_by_id_enrichment_deadline_keeps_mangadex_result(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+        self.client.get_manga.return_value = {"data": raw_item}
+
+        async def slow_lookup(_mal_id):
+            await asyncio.sleep(0.1)
+            return {"data": {"synopsis": "too late"}}
+
+        self.jikan.get_manga_by_id = AsyncMock(side_effect=slow_lookup)
+        with (
+            patch.object(settings, "enable_jikan_enrichment", True),
+            patch("app.services.manga_service.JIKAN_ENRICHMENT_TIMEOUT", 0.01),
+        ):
+            result = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNotNone(result)
+        self.assertIsNone(result["description"])
+
+    async def test_get_by_id_does_not_swallow_enrichment_cancellation(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe", mal_id=12345)
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.get_manga_by_id = AsyncMock(side_effect=asyncio.CancelledError)
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            with self.assertRaises(asyncio.CancelledError):
+                await self.service.get_by_id("1", user_age=18)
+
+    async def test_skip_enrichment_does_not_poison_later_enriched_lookup(self) -> None:
+        raw_item = _raw_mangadex_item("1", "safe")
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga = AsyncMock(
+            return_value={
+                "data": [{"mal_id": 100, "title": "Manga 1", "synopsis": "Enriched"}]
+            }
+        )
+
+        with patch.object(settings, "enable_jikan_enrichment", True):
+            essential = await self.service.get_by_id(
+                "1", user_age=18, skip_enrichment=True
+            )
+            enriched = await self.service.get_by_id("1", user_age=18)
+
+        self.assertIsNone(essential["description"])
+        self.assertEqual(enriched["description"], "Enriched")
+        self.jikan.search_manga.assert_awaited_once_with("Manga 1")
 
     async def test_get_by_id_jikan_down_returns_mangadex_data(self) -> None:
         """When Jikan is unreachable, enrichment is skipped, MangaDex data returned."""
@@ -1093,6 +1441,8 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.get("malId"), 12345)
         # MangaDex fallback: description stays None
         self.assertIsNone(result.get("description"))
+        self.assertIsNotNone(self.cache.get("manga:base:1"))
+        self.assertIsNone(self.cache.get("manga:enriched:1"))
 
 
 class TestSnapshotPageHasMore(unittest.TestCase):

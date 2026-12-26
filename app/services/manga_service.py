@@ -5,21 +5,27 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import logging
+import unicodedata
 import uuid
 from collections.abc import Awaitable, Callable
 from typing import Any, cast
+
+from pydantic import ValidationError
 
 from app.core.age import can_access_content, can_access_demographic
 from app.core.cache import SimpleCache
 from app.core.config import settings
 from app.core.manga_tags import GENRE_TAG_UUIDS
+from app.models.manga import Manga
 from app.services.jikan_mapper import map_jikan_detail
 from app.services.manga_mapper import apply_statistics, map_mangadex_manga
 from app.sources.jikan_client import JikanClient
 from app.sources.mangadex_client import MangaDexClient
 
 logger = logging.getLogger(__name__)
+JIKAN_ENRICHMENT_TIMEOUT = 5.0
 
 
 class MangaService:
@@ -589,6 +595,7 @@ class MangaService:
         user_age: int | None = None,
         skip_age_filter: bool = False,
         language: str | None = None,
+        skip_enrichment: bool = False,
     ) -> dict | None:
         """Get a single manga by MangaDex ID with optional Jikan enrichment.
 
@@ -601,96 +608,224 @@ class MangaService:
             user_age: User age for content/demographic gating.
             skip_age_filter: Bypass age checks (internal use only).
             language: Language code for title/description resolution.
+            skip_enrichment: Return essential MangaDex metadata without awaiting Jikan.
 
         Returns:
             Mapped manga dict, or ``None`` if age-restricted or not found.
 
         """
         lang_suffix = f":{language}" if language else ""
-        cache_key = f"manga:{manga_id}{lang_suffix}"
-        cached = self._cache.get(cache_key)
-
-        if cached is not None:
-            # Cache always stores raw (unfiltered) data; re-evaluate access
-            # per request so that a prior ``skip_age_filter=True`` call cannot
-            # poison the shared cache for age-restricted readers.
-            if skip_age_filter:
-                return cast("dict", cached)
-            if user_age is None and cached.get("contentRating") != "safe":
-                return None  # guest: only safe content
-            if can_access_content(
-                cached.get("contentRating"), user_age
-            ) and can_access_demographic(
-                cached.get("demographic"), user_age, cached.get("contentRating")
-            ):
-                return cast("dict", cached)
-            return None
-
-        payload = await self._client.get_manga(manga_id)
-        item = payload.get("data")
-        if not item:
-            return None
-
-        # Base MangaDex — always cache raw data
-        result = map_mangadex_manga(item, language=language)
-
-        # Apply MangaDex statistics (rating, follows) to populate score/popularity
-        try:
-            stats = await self._client.get_statistics([manga_id])
-            stats_dict = (stats or {}).get("statistics", {})
-            entry_stats = stats_dict.get(manga_id, {})
-            if entry_stats:
-                apply_statistics(result, entry_stats)
-        except Exception:
-            logger.warning("Failed to fetch statistics for %s", manga_id, exc_info=True)
-
-        # 🔥 Enriquecimiento con Jikan (rellenar huecos) — feature flag
-        if settings.enable_jikan_enrichment:
+        base_cache_key = f"manga:base:{manga_id}{lang_suffix}"
+        enriched_cache_key = f"manga:enriched:{manga_id}{lang_suffix}"
+        cached_base = self._cache.get(base_cache_key)
+        base: dict[str, Any] | None = None
+        if cached_base is not None:
             try:
-                jikan_data: dict[str, Any] | None = None
-                mal_id = result.get("malId")
-                if mal_id is not None:
-                    # Preciso: buscar por MAL ID directo
-                    jikan_payload = await self._jikan.get_manga_by_id(mal_id)
-                    jikan_data = map_jikan_detail(
-                        {"data": jikan_payload.get("data", {})}
-                    )
-                else:
-                    # Fallback: búsqueda por título (comportamiento anterior)
-                    jikan_payload = await self._jikan.search_manga(result["title"])
-                    search_data = jikan_payload.get("data", [])
-                    if search_data:
-                        jikan_data = map_jikan_detail({"data": search_data[0]})
-
-                if jikan_data is not None:
-                    for key, value in jikan_data.items():
-                        # Solo rellenamos si MangaDex no tenía el dato
-                        if (
-                            key != "contentRating"
-                            and result.get(key) in (None, [], "")
-                            and value not in (None, [], "")
-                        ):
-                            result[key] = value
-            except Exception:
+                base = self._validated_manga_data(cast("dict[str, Any]", cached_base))
+            except ValidationError:
                 logger.warning(
-                    "Jikan enrichment failed for manga %s, continuing without it",
+                    "Cached MangaDex metadata failed response validation for %s; refreshing",
                     manga_id,
-                    exc_info=True,
                 )
 
-        self._cache.set(cache_key, result)
+        if base is None:
+            payload = await self._client.get_manga(manga_id)
+            item = payload.get("data")
+            if not item:
+                return None
 
-        # Age restriction — applied AFTER cache write so the shared cache
-        # always holds raw data and access is re-evaluated per request.
-        if skip_age_filter:
-            return result
-        if user_age is None and result.get("contentRating") != "safe":
-            return None  # guest: only safe content
-        if not can_access_content(result.get("contentRating"), user_age):
+            try:
+                base = self._validated_manga_data(
+                    map_mangadex_manga(item, language=language)
+                )
+            except ValidationError:
+                logger.warning(
+                    "MangaDex metadata failed response validation for %s",
+                    manga_id,
+                )
+                return None
+            mapped_base = dict(base)
+
+            # Statistics belong to the MangaDex base record and are shared
+            # across enrichment modes.
+            try:
+                stats = await self._client.get_statistics([manga_id])
+                stats_dict = (stats or {}).get("statistics", {})
+                entry_stats = stats_dict.get(manga_id, {})
+                if entry_stats:
+                    apply_statistics(base, entry_stats)
+            except Exception:
+                logger.warning("Failed to fetch manga statistics for %s", manga_id)
+
+            try:
+                base = self._validated_manga_data(base)
+            except ValidationError:
+                logger.warning(
+                    "MangaDex statistics failed response validation for %s; ignoring them",
+                    manga_id,
+                )
+                base = mapped_base
+
+            self._cache.set(base_cache_key, base)
+
+        # Authorization always uses MangaDex's base values. Optional provider
+        # metadata must never change whether a caller can access a manga.
+        if not skip_age_filter and not self._can_access_manga(base, user_age):
             return None
-        if not can_access_demographic(
-            result.get("demographic"), user_age, result.get("contentRating")
-        ):
-            return None
+
+        if skip_enrichment or not settings.enable_jikan_enrichment:
+            return dict(base)
+
+        base_fingerprint = self._base_fingerprint(base)
+        cached_enrichment = self._cache.get(enriched_cache_key)
+        if isinstance(cached_enrichment, dict):
+            cached_fingerprint = cached_enrichment.get("base_fingerprint")
+            cached_fields = cached_enrichment.get("fields")
+            if cached_fingerprint == base_fingerprint and isinstance(
+                cached_fields, dict
+            ):
+                cached_result = dict(base)
+                cached_result.update(cached_fields)
+                try:
+                    return self._validated_manga_data(cached_result)
+                except ValidationError:
+                    logger.warning(
+                        "Cached enrichment failed response validation for %s; refreshing",
+                        manga_id,
+                    )
+
+        result = dict(base)
+        try:
+            jikan_data: dict[str, Any] | None = None
+            mal_id = base.get("malId")
+            if mal_id is not None:
+                jikan_payload = await asyncio.wait_for(
+                    self._jikan.get_manga_by_id(mal_id),
+                    timeout=JIKAN_ENRICHMENT_TIMEOUT,
+                )
+                provider_manga = (
+                    jikan_payload.get("data")
+                    if isinstance(jikan_payload, dict)
+                    else None
+                )
+                if not isinstance(provider_manga, dict):
+                    raise ValueError("Invalid Jikan manga response")
+                if provider_manga.get("mal_id") != mal_id:
+                    raise ValueError("Jikan manga ID did not match")
+                jikan_data = map_jikan_detail({"data": provider_manga})
+            else:
+                jikan_payload = await asyncio.wait_for(
+                    self._jikan.search_manga(base["title"]),
+                    timeout=JIKAN_ENRICHMENT_TIMEOUT,
+                )
+                search_data = (
+                    jikan_payload.get("data")
+                    if isinstance(jikan_payload, dict)
+                    else None
+                )
+                if not isinstance(search_data, list) or not all(
+                    isinstance(candidate, dict) for candidate in search_data
+                ):
+                    raise ValueError("Invalid Jikan search response")
+                matching = [
+                    candidate
+                    for candidate in search_data
+                    if self._titles_match(base["title"], candidate)
+                ]
+                if len(search_data) == 1 and len(matching) == 1:
+                    provider_manga = search_data[0]
+                    provider_mal_id = provider_manga.get("mal_id")
+                    if isinstance(provider_mal_id, int) and not isinstance(
+                        provider_mal_id, bool
+                    ):
+                        jikan_data = map_jikan_detail({"data": provider_manga})
+
+            if jikan_data is not None:
+                provider_candidate = dict(base)
+                for key, value in jikan_data.items():
+                    if key not in {"contentRating", "demographic"}:
+                        provider_candidate[key] = value
+                validated_provider = self._validated_manga_data(provider_candidate)
+
+                enrichment_fields: dict[str, Any] = {}
+                for key, value in jikan_data.items():
+                    # MangaDex owns the fields used for content-access decisions.
+                    if (
+                        key not in {"contentRating", "demographic"}
+                        and base.get(key) in (None, [], "")
+                        and value not in (None, [], "")
+                    ):
+                        validated_value = validated_provider.get(key, value)
+                        result[key] = validated_value
+                        enrichment_fields[key] = validated_value
+
+                result = self._validated_manga_data(result)
+                self._cache.set(
+                    enriched_cache_key,
+                    {
+                        "base_fingerprint": base_fingerprint,
+                        "fields": enrichment_fields,
+                    },
+                )
+        except ValidationError:
+            logger.warning(
+                "Optional Jikan enrichment returned invalid metadata for %s; using base data",
+                manga_id,
+            )
+        except Exception:
+            logger.warning(
+                "Optional Jikan enrichment failed for manga %s; returning base metadata",
+                manga_id,
+            )
 
         return result
+
+    @staticmethod
+    def _can_access_manga(manga: dict[str, Any], user_age: int | None) -> bool:
+        """Apply access policy exclusively to MangaDex-owned authorization fields."""
+        rating = manga.get("contentRating")
+        return (
+            (user_age is not None or rating == "safe")
+            and can_access_content(rating, user_age)
+            and can_access_demographic(manga.get("demographic"), user_age, rating)
+        )
+
+    @staticmethod
+    def _validated_manga_data(manga_data: dict[str, Any]) -> dict[str, Any]:
+        """Return contract-normalized Manga fields while preserving internal extras."""
+        validated = Manga.model_validate(manga_data)
+        normalized = dict(manga_data)
+        normalized.update(validated.model_dump(exclude_unset=True))
+        return normalized
+
+    @staticmethod
+    def _base_fingerprint(manga: dict[str, Any]) -> str:
+        """Identify the current Manga response-contract fields for cache binding."""
+        validated = Manga.model_validate(manga)
+        canonical = json.dumps(
+            validated.model_dump(mode="json"),
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+    @staticmethod
+    def _titles_match(mangadex_title: str, candidate: dict[str, Any]) -> bool:
+        """Require an exact normalized title match before associating search data."""
+
+        def normalize(value: object) -> str:
+            if not isinstance(value, str):
+                return ""
+            normalized = unicodedata.normalize("NFKC", value).casefold()
+            return "".join(character for character in normalized if character.isalnum())
+
+        target = normalize(mangadex_title)
+        titles = [candidate.get("title"), candidate.get("title_english")]
+        aliases = candidate.get("titles")
+        if isinstance(aliases, list):
+            titles.extend(
+                alias.get("title") for alias in aliases if isinstance(alias, dict)
+            )
+        matches = {normalize(title) for title in titles if normalize(title)}
+        return bool(target and target in matches)
