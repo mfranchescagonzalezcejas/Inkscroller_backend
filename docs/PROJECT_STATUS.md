@@ -113,7 +113,6 @@ Production and development custom-domain `/ping` checks return `200 {"ok": true}
 
 - **pre-commit hooks** — ruff lint + ruff format on every commit, unit tests on push
 - **AGENTS.md** — coding standards for AI-assisted code review
-- **GGA (Gentleman Guardian Angel)** — AI code review with OpenCode, runs as pre-commit hook (local, no rate limits)
 - **.coderabbit.yaml** — CodeRabbit configured in CLI-only mode to avoid Fair Usage rate limits
 - **CodeRabbit CLI** — alternative AI review option, run manually with `coderabbit review --base develop`
 

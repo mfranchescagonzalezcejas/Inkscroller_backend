@@ -56,19 +56,14 @@ pytest --cov=app --cov-report=term-missing tests/
 Quick run during development: `pytest tests/ -x` (no coverage, fail fast).
 
 ## Pre-commit / Pre-push Hooks
-The `.pre-commit-config.yaml` wires three groups of hooks into the git
+The `.pre-commit-config.yaml` wires two groups of hooks into the git
 lifecycle:
 
-- **pre-commit** (every commit): `ruff check` + `ruff format`. Fast, no AI.
-- **pre-push** (every push): `mypy`, `pytest --cov-fail-under=75`, and
-  `gga run --ci` (Gentleman Guardian Angel AI review). Heavier, runs
-  once per push instead of every commit.
-- **Skip on demand** (any hook): `SKIP=<hook-id> git <cmd>`. Examples:
-  `SKIP=gga git push` to bypass the AI review, `SKIP=mypy,tests git push`
-  to skip both.
-- **Skip GGA globally for one push**: `SKIP=gga git push`.
+- **pre-commit** (every commit): `ruff check` + `ruff format`.
+- **pre-push** (every push): `mypy` and `pytest --cov-fail-under=75`.
 - **Reinstall hooks** after pulling config changes:
   `source venv/bin/activate && pre-commit install -f -t pre-commit -t pre-push`.
+
 
 ## Performance
 - Upstream calls need retry with exponential backoff

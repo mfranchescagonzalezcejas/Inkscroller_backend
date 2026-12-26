@@ -28,16 +28,3 @@ repos:
         language: system
         pass_filenames: false
         stages: [pre-push]
-
-      - id: gga
-        name: GGA AI review (optional)
-        # GGA (Gentleman Guardian Angel) is an optional local AI code review
-        # tool. Runs at pre-push only; commit loop stays fast (ruff only).
-        # The bash wrapper skips the hook cleanly when the `gga` binary is
-        # not installed — developers without GGA can still commit and push.
-        # SKIP=gga git push     — to bypass on demand
-        # Timeout and provider are configured in .gga.
-        entry: bash -c 'command -v gga >/dev/null 2>&1 || { echo "gga not installed, skipping AI review"; exit 0; }; gga run --ci'
-        language: system
-        pass_filenames: false
-        stages: [pre-push]
