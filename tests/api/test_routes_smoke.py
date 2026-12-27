@@ -111,6 +111,88 @@ class AppSmokeTests(unittest.TestCase):
         self._secret_patcher.stop()
         self.app.dependency_overrides.clear()
 
+    def test_manga_http_responses_preserve_metadata_fields(self):
+        manga = {
+            "id": "manga-metadata-1",
+            "title": "Metadata Example",
+            "contentRating": "safe",
+            "originalLanguage": "ja",
+            "altTitles": [{"ja": "別題"}],
+            "availableTranslatedLanguages": ["en", "es"],
+            "authors": ["Writer"],
+            "artists": ["Artist"],
+            "genres": ["Action"],
+            "themes": ["Survival"],
+            "formats": ["Anthology"],
+            "content": ["Gore"],
+            "externalIds": {"mal": "123"},
+            "officialLinks": {"raw": "http://example.com/raw/title"},
+            "latestUploadedChapter": "12.5",
+        }
+        service = FakeMangaService()
+        service.get_by_id = AsyncMock(return_value=manga)
+        service.search = AsyncMock(
+            return_value={"data": [manga], "limit": 10, "offset": 0, "total": 1}
+        )
+        service.list_manga = AsyncMock(
+            return_value={"data": [manga], "limit": 20, "offset": 0, "total": 1}
+        )
+        self.app.dependency_overrides[get_manga_service] = lambda: service
+
+        with TestClient(self.app) as client:
+            detail = client.get("/manga/manga-metadata-1")
+            search = client.get("/manga/search?q=metadata")
+            listed = client.get("/manga")
+
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(search.status_code, 200)
+        self.assertEqual(listed.status_code, 200)
+        detail_body = detail.json()
+        search_body = search.json()["data"][0]
+        list_body = listed.json()["data"][0]
+        for body in (detail_body, search_body, list_body):
+            self.assertEqual(body["originalLanguage"], "ja")
+            self.assertEqual(body["altTitles"], [{"ja": "別題"}])
+            self.assertEqual(body["availableTranslatedLanguages"], ["en", "es"])
+            self.assertEqual(body["authors"], ["Writer"])
+            self.assertEqual(body["artists"], ["Artist"])
+            self.assertEqual(body["genres"], ["Action"])
+            self.assertEqual(body["themes"], ["Survival"])
+            self.assertEqual(body["formats"], ["Anthology"])
+            self.assertEqual(body["content"], ["Gore"])
+            self.assertEqual(body["externalIds"], {"mal": "123"})
+            self.assertEqual(
+                body["officialLinks"],
+                {"raw": "http://example.com/raw/title"},
+            )
+            self.assertEqual(body["latestUploadedChapter"], "12.5")
+        self.assertEqual(service.get_by_id.await_count, 1)
+        self.assertEqual(service.search.await_count, 1)
+        self.assertEqual(service.list_manga.await_count, 1)
+
+    def test_manga_openapi_schema_documents_additive_metadata_fields(self):
+        manga_properties = self.app.openapi()["components"]["schemas"]["Manga"][
+            "properties"
+        ]
+
+        expected = {
+            "originalLanguage",
+            "altTitles",
+            "artists",
+            "themes",
+            "formats",
+            "content",
+            "availableTranslatedLanguages",
+            "externalIds",
+            "officialLinks",
+            "latestUploadedChapter",
+        }
+        self.assertTrue(expected.issubset(manga_properties))
+        self.assertIn("id", manga_properties)
+        self.assertIn("title", manga_properties)
+        self.assertIn("genres", manga_properties)
+        self.assertIn("malId", manga_properties)
+
     def test_ping_returns_ok(self):
         with TestClient(self.app) as client:
             response = client.get("/ping")

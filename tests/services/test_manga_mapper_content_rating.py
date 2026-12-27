@@ -231,6 +231,59 @@ class MapperLanguageAwareTests(unittest.TestCase):
         result = map_mangadex_manga(item, language="de")
         self.assertEqual(result["title"], "ワンピース")
 
+    def test_title_uses_original_language_before_first_available(self) -> None:
+        item = {
+            "id": "manga-lang-original",
+            "attributes": {
+                "title": {"fr": "Premier titre", "ja": "原題"},
+                "originalLanguage": "ja",
+            },
+        }
+
+        result = map_mangadex_manga(item, language="de")
+
+        self.assertEqual(result["title"], "原題")
+
+    def test_localization_skips_malformed_and_empty_values(self) -> None:
+        item = {
+            "id": "manga-lang-invalid",
+            "attributes": {
+                "title": {"es": " ", "en": 12, "ja": "日本語", "fr": "Titre"},
+                "description": {"es": [], "en": "", "ja": "日本語の説明"},
+                "originalLanguage": "ja",
+            },
+        }
+
+        result = map_mangadex_manga(item, language="es")
+
+        self.assertEqual(result["title"], "日本語")
+        self.assertEqual(result["description"], "日本語の説明")
+
+    def test_localization_uses_first_valid_value_and_safe_defaults(self) -> None:
+        item = {
+            "id": "manga-lang-first-valid",
+            "attributes": {
+                "title": {"fr": None, "zh": "中文", "ko": 5},
+                "description": {"fr": [], "zh": "中文简介"},
+            },
+        }
+
+        result = map_mangadex_manga(item, language="de")
+        empty_result = map_mangadex_manga(
+            {
+                "id": "manga-lang-empty",
+                "attributes": {
+                    "title": {"en": "", "ja": 7},
+                    "description": {"en": " ", "ja": None},
+                },
+            }
+        )
+
+        self.assertEqual(result["title"], "中文")
+        self.assertEqual(result["description"], "中文简介")
+        self.assertEqual(empty_result["title"], "Unknown")
+        self.assertIsNone(empty_result["description"])
+
     def test_description_resolves_requested_language(self) -> None:
         """language=es → description in Spanish."""
         result = map_mangadex_manga(self._make_item(), language="es")
@@ -246,8 +299,8 @@ class MapperLanguageAwareTests(unittest.TestCase):
         result = map_mangadex_manga(self._make_item())
         self.assertEqual(result["description"], "English description")
 
-    def test_description_none_when_no_english(self) -> None:
-        """No description in requested language or en → None."""
+    def test_description_falls_back_to_original_language(self) -> None:
+        """No requested or English text falls back to the original language."""
         item = {
             "id": "manga-lang-003",
             "attributes": {
@@ -260,7 +313,7 @@ class MapperLanguageAwareTests(unittest.TestCase):
             "relationships": [],
         }
         result = map_mangadex_manga(item, language="es")
-        self.assertIsNone(result["description"])
+        self.assertEqual(result["description"], "日本語の説明")
 
 
 if __name__ == "__main__":

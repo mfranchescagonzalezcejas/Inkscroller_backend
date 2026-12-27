@@ -1,6 +1,6 @@
 """Pydantic models for manga data and library metadata."""
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class LibraryMetadata(BaseModel):
@@ -27,6 +27,7 @@ class Manga(BaseModel):
 
     description: str | None = None
     coverUrl: str | None = None
+    latestUploadedChapter: str | None = None
 
     demographic: str | None = None
     status: str | None = None
@@ -38,10 +39,21 @@ class Manga(BaseModel):
     members: int | None = None
     favorites: int | None = None
 
-    authors: list[str] = []
+    authors: list[str] = Field(default_factory=list)
+    artists: list[str] = Field(default_factory=list)
     serialization: str | None = None
 
-    genres: list[str] = []
+    genres: list[str] = Field(default_factory=list)
+    themes: list[str] = Field(default_factory=list)
+    formats: list[str] = Field(default_factory=list)
+    content: list[str] = Field(default_factory=list)
+
+    # Native MangaDex metadata; absent upstream values remain empty/None.
+    originalLanguage: str | None = None
+    altTitles: list[dict[str, str]] = Field(default_factory=list)
+    availableTranslatedLanguages: list[str] = Field(default_factory=list)
+    externalIds: dict[str, str] = Field(default_factory=dict)
+    officialLinks: dict[str, str] = Field(default_factory=dict)
 
     # Lectura (MangaDex)
     chapters: int | None = None
