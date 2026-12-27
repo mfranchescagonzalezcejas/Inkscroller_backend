@@ -26,6 +26,9 @@ from app.sources.mangadex_client import MangaDexClient
 
 logger = logging.getLogger(__name__)
 JIKAN_ENRICHMENT_TIMEOUT = 5.0
+_MANGADEX_STATISTICS_FIELDS = frozenset(
+    {"ratingAverage", "ratingBayesian", "ratingVotes", "follows"}
+)
 
 
 class MangaService:
@@ -649,7 +652,7 @@ class MangaService:
             # Statistics belong to the MangaDex base record and are shared
             # across enrichment modes.
             try:
-                stats = await self._client.get_statistics([manga_id])
+                stats = await self._client.get_manga_statistics(manga_id)
                 stats_dict = (stats or {}).get("statistics", {})
                 entry_stats = stats_dict.get(manga_id, {})
                 if entry_stats:
@@ -743,7 +746,10 @@ class MangaService:
             if jikan_data is not None:
                 provider_candidate = dict(base)
                 for key, value in jikan_data.items():
-                    if key not in {"contentRating", "demographic"}:
+                    if (
+                        key not in {"contentRating", "demographic"}
+                        and key not in _MANGADEX_STATISTICS_FIELDS
+                    ):
                         provider_candidate[key] = value
                 validated_provider = self._validated_manga_data(provider_candidate)
 
@@ -752,6 +758,7 @@ class MangaService:
                     # MangaDex owns the fields used for content-access decisions.
                     if (
                         key not in {"contentRating", "demographic"}
+                        and key not in _MANGADEX_STATISTICS_FIELDS
                         and base.get(key) in (None, [], "")
                         and value not in (None, [], "")
                     ):

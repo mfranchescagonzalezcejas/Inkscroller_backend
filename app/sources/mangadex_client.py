@@ -328,3 +328,10 @@ class MangaDexClient:
                 for manga_id in manga_ids
             }
         }
+
+    @with_retry(retryable_status_codes=_RETRYABLE_STATUS_CODES)
+    async def get_manga_statistics(self, manga_id: str) -> dict[str, Any]:
+        """Fetch complete statistics, including the rating distribution, for one manga."""
+        response = await self._get(f"/statistics/manga/{manga_id}")
+        response.raise_for_status()
+        return cast("dict[str, Any]", response.json())
