@@ -12,6 +12,7 @@ from app.core.firebase_auth import (
     verify_firebase_token,
 )
 from app.services.chapter_pages_service import ChapterPagesService
+from app.services.chapter_catalog_service import ChapterCatalogService
 from app.services.chapter_service import ChapterService
 from app.services.manga_service import MangaService
 from app.services.tag_service import TagService
@@ -127,6 +128,14 @@ def get_tag_service(request: Request) -> TagService:
 def get_chapter_service(request: Request) -> ChapterService:
     """Build a :class:`ChapterService` with the shared MangaDex client and cache for the current request."""
     return ChapterService(
+        client=MangaDexClient(request.app.state.mangadex_http),
+        cache=get_shared_cache(request),
+    )
+
+
+def get_chapter_catalog_service(request: Request) -> ChapterCatalogService:
+    """Build a MangaDex catalog service with the shared cache for this request."""
+    return ChapterCatalogService(
         client=MangaDexClient(request.app.state.mangadex_http),
         cache=get_shared_cache(request),
     )

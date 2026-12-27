@@ -2,19 +2,24 @@
 
 from typing import cast
 
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.age import CONTENT_AGE_LIMITS, can_access_content, can_access_demographic
 from app.core.dependencies import (
+    get_chapter_catalog_service,
     get_chapter_pages_service,
     get_chapter_service,
     get_manga_service,
     get_user_age,
     get_user_language,
 )
+from app.models.chapter_catalog import ChapterCatalogResponse
 from app.models.chapter import Chapter, ChapterLanguagesResponse
 from app.models.home_chapter import HomeChapter
 from app.services.chapter_pages_service import ChapterPagesService
+from app.services.chapter_catalog_service import ChapterCatalogService
 from app.services.chapter_service import ChapterService
 from app.services.manga_service import MangaService
 
@@ -129,6 +134,31 @@ async def get_manga_chapter_languages(
         available=available,
         matched=matched,
         chapters=chapters,
+    )
+
+
+@router.get("/manga/{manga_id}/catalog", response_model=ChapterCatalogResponse)
+async def get_manga_chapter_catalog(
+    manga_id: UUID,
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    catalog_service: ChapterCatalogService = Depends(get_chapter_catalog_service),
+    manga_service: MangaService = Depends(get_manga_service),
+    user_age: int | None = Depends(get_user_age),
+) -> ChapterCatalogResponse:
+    """Return the global MangaDex chapter catalog after per-request age checks."""
+    manga = await _require_manga_access(str(manga_id), manga_service, user_age)
+    return await catalog_service.get_catalog(
+        str(manga_id),
+        {
+            "lastChapter": manga.get("lastChapter"),
+            "lastVolume": manga.get("lastVolume"),
+            "chapterNumbersResetOnNewVolume": manga.get(
+                "chapterNumbersResetOnNewVolume"
+            ),
+        },
+        limit=limit,
+        offset=offset,
     )
 
 
