@@ -39,6 +39,12 @@ class Manga(BaseModel):
     members: int | None = None
     favorites: int | None = None
 
+    # Native MangaDex rating and follow statistics.
+    ratingAverage: float | None = None
+    ratingBayesian: float | None = None
+    ratingVotes: int | None = None
+    follows: int | None = None
+
     authors: list[str] = Field(default_factory=list)
     artists: list[str] = Field(default_factory=list)
     serialization: str | None = None

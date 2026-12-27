@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import re
+from numbers import Real
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -310,6 +312,10 @@ def map_mangadex_manga(
         "popularity": None,
         "members": None,
         "favorites": None,
+        "ratingAverage": None,
+        "ratingBayesian": None,
+        "ratingVotes": None,
+        "follows": None,
         "authors": authors,
         "artists": artists,
         "serialization": None,
@@ -318,17 +324,58 @@ def map_mangadex_manga(
     }
 
 
-def apply_statistics(manga: dict[str, Any], stats: dict[str, Any]) -> dict[str, Any]:
+def apply_statistics(manga: dict[str, Any], stats: object) -> dict[str, Any]:
     """Apply statistics (rating, follows) to a manga dict."""
-    if not stats:
+    for field in ("ratingAverage", "ratingBayesian", "ratingVotes", "follows"):
+        manga.setdefault(field, None)
+
+    if not isinstance(stats, dict):
         return manga
 
     rating = stats.get("rating", {})
-    follows = stats.get("follows", 0)
+    if not isinstance(rating, dict):
+        rating = {}
 
-    # Update with actual values from MangaDex
-    manga["score"] = rating.get("bayesian") or rating.get("average")
-    manga["popularity"] = follows
-    manga["favorites"] = follows  # Same value, keeping for compatibility
+    average = _valid_rating(rating.get("average"))
+    bayesian = _valid_rating(rating.get("bayesian"))
+    if average is not None:
+        manga["ratingAverage"] = average
+    if bayesian is not None:
+        manga["ratingBayesian"] = bayesian
+
+    distribution = rating.get("distribution")
+    if isinstance(distribution, dict) and set(distribution) == {
+        str(value) for value in range(1, 11)
+    }:
+        counts = distribution.values()
+        if all(
+            isinstance(count, int) and not isinstance(count, bool) and count >= 0
+            for count in counts
+        ):
+            manga["ratingVotes"] = sum(counts)
+
+    follows = stats.get("follows")
+    if isinstance(follows, int) and not isinstance(follows, bool) and follows >= 0:
+        manga["follows"] = follows
+        manga["popularity"] = follows
+        manga["favorites"] = follows  # Legacy alias retained for compatibility.
+
+    score = bayesian if bayesian is not None else average
+    if score is not None:
+        manga["score"] = score
 
     return manga
+
+
+def _valid_rating(value: object) -> float | None:
+    """Accept only finite numeric MangaDex ratings in the documented 1–10 range."""
+    if isinstance(value, bool) or not isinstance(value, Real):
+        return None
+    try:
+        rating = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+
+    if not math.isfinite(rating) or not 1 <= rating <= 10:
+        return None
+    return rating

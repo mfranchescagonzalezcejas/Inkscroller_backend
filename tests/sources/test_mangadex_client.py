@@ -110,6 +110,14 @@ class TestMangaDexClientGetManga(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(path, "/manga/manga-1")
         self.assertEqual(params["includes[]"], ["cover_art", "author", "artist"])
 
+    async def test_get_manga_statistics_uses_single_individual_endpoint_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.get_manga_statistics("manga-1")
+
+        self.assertEqual(recorder.requests, [("/statistics/manga/manga-1", {})])
+
 
 class TestMangaDexClientCollectionMetadata(unittest.IsolatedAsyncioTestCase):
     async def test_search_includes_author_and_artist_in_existing_request(self):
