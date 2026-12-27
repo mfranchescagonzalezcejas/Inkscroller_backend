@@ -519,7 +519,7 @@ class TestNoBulkDownloadEndpoint(unittest.TestCase):
 
         manga_service = AsyncMock()
         manga_service.get_by_id = AsyncMock(
-            side_effect=lambda manga_id, user_age=None, skip_age_filter=False: {
+            side_effect=lambda manga_id, user_age=None, skip_age_filter=False, skip_enrichment=False: {
                 "id": "safe-manga",
                 "title": "Safe Manga",
                 "contentRating": "safe",

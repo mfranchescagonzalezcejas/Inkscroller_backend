@@ -146,7 +146,7 @@ class MangaDexClient:
         response = await self._get(
             f"/manga/{manga_id}",
             params={
-                "includes[]": ["cover_art"],
+                "includes[]": ["cover_art", "author", "artist"],
             },
         )
         response.raise_for_status()

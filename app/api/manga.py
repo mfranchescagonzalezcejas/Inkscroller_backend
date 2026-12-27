@@ -108,10 +108,16 @@ async def get_manga(
     to the first available value.
     """
     manga_id = manga_id.strip()
-    manga = await service.get_by_id(manga_id, user_age=user_age, language=language)
+    manga = await service.get_by_id(
+        manga_id,
+        user_age=user_age,
+        language=language,
+    )
     if manga is None:
         # Check if it exists but is blocked by age restriction
-        full_manga = await service.get_by_id(manga_id, skip_age_filter=True)
+        full_manga = await service.get_by_id(
+            manga_id, skip_age_filter=True, skip_enrichment=True
+        )
         if full_manga and not can_access_content(
             cast("str | None", full_manga.get("contentRating")), user_age
         ):

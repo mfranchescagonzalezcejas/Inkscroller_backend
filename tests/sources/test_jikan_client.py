@@ -45,3 +45,16 @@ class TestJikanClientGetMangaById(IsolatedAsyncioTestCase):
 
         with self.assertRaises(httpx.HTTPStatusError):
             await self.jikan.get_manga_by_id(99999)
+
+
+class TestJikanClientSearch(IsolatedAsyncioTestCase):
+    async def test_search_returns_multiple_candidates_for_identity_check(self):
+        client = MagicMock()
+        response = MagicMock()
+        response.raise_for_status = MagicMock()
+        response.json = MagicMock(return_value={"data": []})
+        client.get = AsyncMock(return_value=response)
+
+        await JikanClient(client).search_manga("Example")
+
+        self.assertEqual(client.get.await_args.kwargs["params"]["limit"], 5)

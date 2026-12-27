@@ -68,6 +68,7 @@ class FakeMangaServiceWithAge:
         user_age: int | None = None,
         skip_age_filter: bool = False,
         language: str | None = None,
+        skip_enrichment: bool = False,
     ) -> dict | None:
         self.calls.append(
             {
@@ -76,6 +77,7 @@ class FakeMangaServiceWithAge:
                 "user_age": user_age,
                 "skip_age_filter": skip_age_filter,
                 "language": language,
+                "skip_enrichment": skip_enrichment,
             }
         )
         manga = self.manga_db.get(manga_id)

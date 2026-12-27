@@ -46,9 +46,13 @@ async def _require_manga_access(
 
     Raises HTTPException 403 or 404 for denied or unknown manga.
     """
-    manga = await manga_service.get_by_id(manga_id, user_age=user_age)
+    manga = await manga_service.get_by_id(
+        manga_id, user_age=user_age, skip_enrichment=True
+    )
     if manga is None:
-        full_manga = await manga_service.get_by_id(manga_id, skip_age_filter=True)
+        full_manga = await manga_service.get_by_id(
+            manga_id, skip_age_filter=True, skip_enrichment=True
+        )
         if full_manga is None:
             raise HTTPException(status_code=404, detail="Manga not found")
 

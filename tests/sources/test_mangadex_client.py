@@ -98,6 +98,19 @@ class TestMangaDexClientGetChapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params.get("translatedLanguage[]"), "es")
 
 
+class TestMangaDexClientGetManga(unittest.IsolatedAsyncioTestCase):
+    async def test_get_manga_requests_metadata_relationships_in_one_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.get_manga("manga-1")
+
+        self.assertEqual(len(recorder.requests), 1)
+        path, params = recorder.requests[0]
+        self.assertEqual(path, "/manga/manga-1")
+        self.assertEqual(params["includes[]"], ["cover_art", "author", "artist"])
+
+
 class TestMangaDexClientThrottling(unittest.IsolatedAsyncioTestCase):
     async def test_clients_share_rate_limit(self) -> None:
         limiter = _MangaDexRateLimiter(interval_seconds=0.01)

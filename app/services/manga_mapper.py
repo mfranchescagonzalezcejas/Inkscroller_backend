@@ -30,9 +30,15 @@ def map_mangadex_manga(
     """
     attributes = item.get("attributes", {})
     relationships = item.get("relationships", [])
+    if not isinstance(attributes, dict):
+        attributes = {}
+    if not isinstance(relationships, list):
+        relationships = []
 
     # Title (language-aware: requested → en → first available)
     titles = attributes.get("title", {})
+    if not isinstance(titles, dict):
+        titles = {}
     title = (
         titles.get(language)
         or titles.get("en")
@@ -41,6 +47,8 @@ def map_mangadex_manga(
 
     # Description (language-aware: requested → en → None)
     descriptions = attributes.get("description", {})
+    if not isinstance(descriptions, dict):
+        descriptions = {}
     description = descriptions.get(language) or descriptions.get("en")
 
     # Demographic
@@ -56,10 +64,21 @@ def map_mangadex_manga(
 
     # Cover
     cover_file = None
+    authors: list[str] = []
+    seen_authors: set[str] = set()
     for rel in relationships:
+        if not isinstance(rel, dict):
+            continue
+        rel_attributes = rel.get("attributes")
+        if not isinstance(rel_attributes, dict):
+            rel_attributes = {}
         if rel.get("type") == "cover_art":
-            cover_file = rel.get("attributes", {}).get("fileName")
-            break
+            cover_file = rel_attributes.get("fileName")
+        elif rel.get("type") == "author":
+            name = rel_attributes.get("name")
+            if isinstance(name, str) and name and name not in seen_authors:
+                authors.append(name)
+                seen_authors.add(name)
 
     cover_url = (
         f"{COVER_BASE_URL}/{item['id']}/{cover_file}.256.jpg" if cover_file else None
@@ -67,6 +86,8 @@ def map_mangadex_manga(
 
     # MAL ID from MangaDex links (used by Jikan enrichment)
     links = attributes.get("links") or {}
+    if not isinstance(links, dict):
+        links = {}
     mal_id = links.get("mal")
     if mal_id is not None:
         try:
@@ -89,11 +110,27 @@ def map_mangadex_manga(
 
     # Tags - extract genre names from attributes
     tags = attributes.get("tags", [])
-    genre_names = [
-        tag.get("attributes", {}).get("name", {}).get("en", "")
-        for tag in tags
-        if tag.get("attributes", {}).get("group") == "genre"
-    ]
+    if not isinstance(tags, list):
+        tags = []
+    genre_names: list[str] = []
+    for tag in tags:
+        if not isinstance(tag, dict):
+            continue
+        tag_attributes = tag.get("attributes")
+        if (
+            not isinstance(tag_attributes, dict)
+            or tag_attributes.get("group") != "genre"
+        ):
+            continue
+        names = tag_attributes.get("name")
+        if not isinstance(names, dict):
+            continue
+        genre_name = names.get("en")
+        if isinstance(genre_name, str) and genre_name:
+            genre_names.append(genre_name)
+    year = attributes.get("year")
+    if isinstance(year, bool) or not isinstance(year, int):
+        year = None
 
     return {
         "id": item.get("id"),
@@ -116,9 +153,9 @@ def map_mangadex_manga(
         "popularity": None,
         "members": None,
         "favorites": None,
-        "authors": [],
+        "authors": authors,
         "serialization": None,
-        "startYear": None,
+        "startYear": year,
         "endYear": None,
     }
 
