@@ -1259,6 +1259,16 @@ class LibraryEndpointTests(unittest.TestCase):
         self.assertEqual(entry["startYear"], 2020)
         self.assertEqual(entry["endYear"], 2022)
         self.assertEqual(entry["malId"], 12345)
+        self.assertIsNone(entry["originalLanguage"])
+        self.assertEqual(entry["altTitles"], [])
+        self.assertEqual(entry["availableTranslatedLanguages"], [])
+        self.assertEqual(entry["artists"], [])
+        self.assertEqual(entry["themes"], [])
+        self.assertEqual(entry["formats"], [])
+        self.assertEqual(entry["content"], [])
+        self.assertEqual(entry["externalIds"], {})
+        self.assertEqual(entry["officialLinks"], {})
+        self.assertIsNone(entry["latestUploadedChapter"])
         # Library metadata preserved.
         self.assertEqual(entry["library"]["library_status"], "reading")
 

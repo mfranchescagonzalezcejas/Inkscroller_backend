@@ -111,6 +111,44 @@ class TestMangaDexClientGetManga(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params["includes[]"], ["cover_art", "author", "artist"])
 
 
+class TestMangaDexClientCollectionMetadata(unittest.IsolatedAsyncioTestCase):
+    async def test_search_includes_author_and_artist_in_existing_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.search_manga("Example")
+
+        self.assertEqual(len(recorder.requests), 1)
+        self.assertEqual(
+            recorder.requests[0][1]["includes[]"],
+            ["cover_art", "author", "artist"],
+        )
+
+    async def test_list_includes_author_and_artist_in_existing_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.list_manga(limit=10, offset=0)
+
+        self.assertEqual(len(recorder.requests), 1)
+        self.assertEqual(
+            recorder.requests[0][1]["includes[]"],
+            ["cover_art", "author", "artist"],
+        )
+
+    async def test_bulk_manga_includes_author_and_artist_in_existing_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.get_manga_list_by_ids(["manga-1"])
+
+        self.assertEqual(len(recorder.requests), 1)
+        self.assertEqual(
+            recorder.requests[0][1]["includes[]"],
+            ["cover_art", "author", "artist"],
+        )
+
+
 class TestMangaDexClientThrottling(unittest.IsolatedAsyncioTestCase):
     async def test_clients_share_rate_limit(self) -> None:
         limiter = _MangaDexRateLimiter(interval_seconds=0.01)

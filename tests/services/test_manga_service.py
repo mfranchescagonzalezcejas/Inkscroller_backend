@@ -956,6 +956,53 @@ class TestGetByIdByAge(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["id"], "1")
 
     @patch("app.services.manga_service.settings")
+    async def test_get_by_id_preserves_native_metadata_through_cache(
+        self, mock_settings
+    ) -> None:
+        mock_settings.enable_jikan_enrichment = False
+        raw_item = _raw_mangadex_item("1", "safe")
+        raw_item["attributes"].update(
+            {
+                "originalLanguage": "ja",
+                "altTitles": [{"ja": "別題"}],
+                "availableTranslatedLanguages": ["en"],
+                "latestUploadedChapter": "12.5",
+                "links": {
+                    "mal": "123",
+                    "raw": "http://example.com/raw/title",
+                },
+            }
+        )
+        raw_item["relationships"] = [
+            {"type": "author", "attributes": {"name": "Writer"}},
+            {"type": "artist", "attributes": {"name": "Artist"}},
+        ]
+        self.client.get_manga.return_value = {"data": raw_item}
+        self.jikan.search_manga = AsyncMock()
+        self.jikan.get_manga_by_id = AsyncMock()
+        cache = SimpleCache()
+        service = MangaService(self.client, self.jikan, cache)
+
+        first = await service.get_by_id("1", user_age=18, skip_enrichment=True)
+        second = await service.get_by_id("1", user_age=18, skip_enrichment=True)
+
+        for result in (first, second):
+            self.assertEqual(result["originalLanguage"], "ja")
+            self.assertEqual(result["altTitles"], [{"ja": "別題"}])
+            self.assertEqual(result["availableTranslatedLanguages"], ["en"])
+            self.assertEqual(result["latestUploadedChapter"], "12.5")
+            self.assertEqual(result["externalIds"], {"mal": "123"})
+            self.assertEqual(
+                result["officialLinks"],
+                {"raw": "http://example.com/raw/title"},
+            )
+            self.assertEqual(result["authors"], ["Writer"])
+            self.assertEqual(result["artists"], ["Artist"])
+        self.client.get_manga.assert_awaited_once_with("1")
+        self.jikan.search_manga.assert_not_awaited()
+        self.jikan.get_manga_by_id.assert_not_awaited()
+
+    @patch("app.services.manga_service.settings")
     async def test_get_by_id_safe_always_allowed(self, mock_settings) -> None:
         """Safe manga is accessible regardless of age."""
         mock_settings.enable_jikan_enrichment = False

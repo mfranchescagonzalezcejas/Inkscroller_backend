@@ -123,12 +123,15 @@ class MangaDexClient:
         content_ratings: list[str] | None = None,
         demographic: list[str] | None = None,
     ) -> dict[str, Any]:
-        """Search manga by title with pagination, content rating, and demographic filters."""
+        """Search with cover, author and artist relationships in the same request.
+
+        The expanded response is larger but avoids per-manga relationship requests.
+        """
         params: dict[str, Any] = {
             "title": query,
             "limit": limit,
             "offset": offset,
-            "includes[]": ["cover_art"],
+            "includes[]": ["cover_art", "author", "artist"],
             "contentRating[]": content_ratings or self._ALLOWED_CONTENT_RATINGS,
         }
         if demographic:
@@ -142,7 +145,7 @@ class MangaDexClient:
 
     @with_retry(retryable_status_codes=_RETRYABLE_STATUS_CODES)
     async def get_manga(self, manga_id: str) -> dict[str, Any]:
-        """Fetch a single manga by its MangaDex UUID, including cover-art relationship."""
+        """Fetch manga and cover, author and artist relationships in one request."""
         response = await self._get(
             f"/manga/{manga_id}",
             params={
@@ -199,7 +202,7 @@ class MangaDexClient:
 
     @with_retry(retryable_status_codes=_RETRYABLE_STATUS_CODES)
     async def get_manga_list_by_ids(self, manga_ids: list[str]) -> dict[str, Any]:
-        """Bulk-fetch multiple manga by their UUIDs (max 100 per call). Returns cover-art relationships."""
+        """Bulk-fetch up to 100 manga with cover, author and artist relationships."""
         if not manga_ids:
             return {"data": []}
 
@@ -207,7 +210,7 @@ class MangaDexClient:
             "/manga",
             params={
                 "ids[]": manga_ids,
-                "includes[]": ["cover_art"],
+                "includes[]": ["cover_art", "author", "artist"],
                 "limit": min(len(manga_ids), 100),
                 # Include all content ratings — see get_chapters comment.
                 "contentRating[]": ["safe", "suggestive", "erotica", "pornographic"],
@@ -258,11 +261,11 @@ class MangaDexClient:
         order_map: dict[str, str] | None = None,
         content_ratings: list[str] | None = None,
     ) -> dict[str, Any]:
-        """List manga with filters (title, demographic, status, order, genre tags) and pagination."""
+        """List manga with filters and cover, author and artist relationships."""
         params: dict[str, Any] = {
             "limit": limit,
             "offset": offset,
-            "includes[]": ["cover_art"],
+            "includes[]": ["cover_art", "author", "artist"],
             "contentRating[]": content_ratings or self._ALLOWED_CONTENT_RATINGS,
         }
 

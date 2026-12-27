@@ -59,8 +59,9 @@ Quick run during development: `pytest tests/ -x` (no coverage, fail fast).
 The `.pre-commit-config.yaml` wires two groups of hooks into the git
 lifecycle:
 
-- **pre-commit** (every commit): `ruff check` + `ruff format`.
-- **pre-push** (every push): `mypy` and `pytest --cov-fail-under=75`.
+- **pre-commit** (commit stage): `ruff check --fix` followed by `ruff format`.
+- **pre-push** (push stage): `venv/bin/python -m mypy app/ main.py` followed by
+  `venv/bin/python -m pytest --cov=app --cov-fail-under=75 tests/`.
 - **Reinstall hooks** after pulling config changes:
   `source venv/bin/activate && pre-commit install -f -t pre-commit -t pre-push`.
 
