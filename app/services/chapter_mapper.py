@@ -18,6 +18,7 @@ def map_mangadex_chapter(item: dict[str, Any]) -> dict[str, Any]:
     return {
         "id": item.get("id"),
         "number": attr.get("chapter"),
+        "volume": _optional_label(attr.get("volume")),
         "title": attr.get("title"),
         "date": date,
         "scanlation_group": _extract_scanlation_group_name(item),
@@ -27,6 +28,13 @@ def map_mangadex_chapter(item: dict[str, Any]) -> dict[str, Any]:
         "external": external_url is not None,
         "externalUrl": external_url,
     }
+
+
+def _optional_label(value: object) -> str | None:
+    """Keep non-empty chapter/volume labels as strings without numeric coercion."""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
 
 
 def _extract_scanlation_group_name(item: dict[str, Any]) -> str | None:
