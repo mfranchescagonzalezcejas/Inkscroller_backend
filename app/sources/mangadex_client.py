@@ -166,6 +166,13 @@ class MangaDexClient:
         return cast("dict[str, Any]", response.json())
 
     @with_retry(retryable_status_codes=_RETRYABLE_STATUS_CODES)
+    async def get_manga_relations(self, manga_id: str) -> dict[str, Any]:
+        """Fetch one manga's MangaDex relationship resources."""
+        response = await self._get(f"/manga/{manga_id}/relation")
+        response.raise_for_status()
+        return cast("dict[str, Any]", response.json())
+
+    @with_retry(retryable_status_codes=_RETRYABLE_STATUS_CODES)
     async def get_chapters(
         self,
         manga_id: str,

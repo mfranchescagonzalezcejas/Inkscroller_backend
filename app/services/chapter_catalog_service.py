@@ -13,8 +13,10 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Literal
 from uuid import UUID
 
+from app.core.age import can_access_content, can_access_demographic
 from app.core.cache import SimpleCache
 from app.core.config import settings
+from app.services.manga_mapper import map_mangadex_manga
 from app.models.chapter_catalog import (
     CatalogChapter,
     ChapterLanguageCoverage,
@@ -25,6 +27,8 @@ from app.models.chapter_catalog import (
     ChapterCatalogSourceProvenance,
     ChapterReleaseAvailability,
     ChapterReleaseOption,
+    RelatedMangaWork,
+    RelatedMangaWorksResponse,
 )
 from app.sources.mangadex_client import MangaDexClient
 
@@ -37,6 +41,400 @@ _RELEASE_CACHE_PREFIX = "chapter-catalog:v1:language:"
 _RELEASE_PAGE_SIZE = 100
 _MAX_RELEASE_PAGES = 20
 _RELEASE_FEED_TIMEOUT_SECONDS = 8.0
+_RELATED_CACHE_PREFIX = "chapter-catalog:v1:related:"
+_MAX_RELATED_RECORDS = 100
+_MANGA_DEMOGRAPHICS = {"shounen", "shoujo", "seinen", "josei", "none"}
+_MANGA_CONTENT_RATINGS = {"safe", "suggestive", "erotica", "pornographic"}
+_RELATED_PHASE_TIMEOUT_SECONDS = 8.0
+_MANGA_RELATION_TYPES = {
+    "adapted_from",
+    "based_on",
+    "colored",
+    "doujinshi",
+    "monochrome",
+    "main_story",
+    "alternate_story",
+    "alternate_version",
+    "prequel",
+    "preserialization",
+    "serialization",
+    "sequel",
+    "side_story",
+    "shared_universe",
+    "spin_off",
+    "same_franchise",
+}
+
+
+class RelatedMangaSourceAccessError(Exception):
+    """Strict source access failed after the existing route-level check."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__("Manga source is unavailable")
+        self.status_code = status_code
+
+
+def _canonical_uuid(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = str(UUID(value))
+    except ValueError:
+        return None
+    return parsed if parsed == value else None
+
+
+def _successful_response_envelope(
+    payload: object, accepted_responses: set[str]
+) -> bool:
+    if not isinstance(payload, dict):
+        return False
+    if "result" in payload and payload["result"] != "ok":
+        return False
+    if "response" in payload and payload["response"] not in accepted_responses:
+        return False
+    return True
+
+
+def _manga_authorization_metadata(item: object) -> tuple[str, str | None] | None:
+    if not isinstance(item, dict) or item.get("type") != "manga":
+        return None
+    attributes = item.get("attributes")
+    if not isinstance(attributes, dict):
+        return None
+    rating = attributes.get("contentRating")
+    if (
+        "contentRating" not in attributes
+        or not isinstance(rating, str)
+        or rating not in _MANGA_CONTENT_RATINGS
+    ):
+        return None
+    if "publicationDemographic" not in attributes:
+        return None
+    demographic = attributes.get("publicationDemographic")
+    if demographic is None:
+        return rating, None
+    if not isinstance(demographic, str) or demographic not in _MANGA_DEMOGRAPHICS:
+        return None
+    normalized_demographic = None if demographic == "none" else demographic
+    return rating, normalized_demographic
+
+
+def _metadata_allows_access(
+    metadata: tuple[str, str | None], user_age: int | None
+) -> bool:
+    rating, demographic = metadata
+    return can_access_demographic(demographic, user_age, rating) and can_access_content(
+        rating, user_age
+    )
+
+
+def _manga_item_access(item: object, user_age: int | None) -> bool | None:
+    metadata = _manga_authorization_metadata(item)
+    if metadata is None:
+        return None
+    return _metadata_allows_access(metadata, user_age)
+
+
+def _map_related_manga_item(
+    item: object, expected_id: str
+) -> tuple[dict[str, Any] | None, tuple[str, str | None] | None, bool]:
+    """Normalize mapper inputs and reject metadata that cannot be serialized safely."""
+    metadata = _manga_authorization_metadata(item)
+    if metadata is None or not isinstance(item, dict):
+        return None, None, True
+    manga_id = _canonical_uuid(item.get("id"))
+    attributes = item.get("attributes")
+    if manga_id != expected_id or not isinstance(attributes, dict):
+        return None, None, True
+
+    status = attributes.get("status")
+    if status is not None and not isinstance(status, str):
+        return None, metadata, True
+
+    malformed = False
+    safe_attributes = dict(attributes)
+    raw_titles = attributes.get("title")
+    if not isinstance(raw_titles, dict):
+        return None, metadata, True
+    safe_titles = {
+        locale: title
+        for locale, title in raw_titles.items()
+        if isinstance(locale, str) and isinstance(title, str) and title.strip()
+    }
+    if not safe_titles:
+        return None, metadata, True
+    safe_attributes["title"] = safe_titles
+
+    description = attributes.get("description")
+    if description is not None and not isinstance(description, (str, dict)):
+        safe_attributes["description"] = None
+        malformed = True
+
+    alternate_titles = attributes.get("altTitles", [])
+    if not isinstance(alternate_titles, list):
+        safe_attributes["altTitles"] = []
+        malformed = True
+    else:
+        safe_alternate_titles: list[dict[str, str]] = []
+        for value in alternate_titles:
+            if not isinstance(value, dict):
+                malformed = True
+                continue
+            safe_value = {
+                locale: title
+                for locale, title in value.items()
+                if isinstance(locale, str) and isinstance(title, str) and title.strip()
+            }
+            if safe_value:
+                safe_alternate_titles.append(safe_value)
+            if len(safe_value) != len(value):
+                malformed = True
+        safe_attributes["altTitles"] = safe_alternate_titles
+
+    tags = attributes.get("tags", [])
+    if not isinstance(tags, list):
+        safe_attributes["tags"] = []
+        malformed = True
+    else:
+        safe_tags: list[dict[str, Any]] = []
+        for tag in tags:
+            tag_attributes = tag.get("attributes") if isinstance(tag, dict) else None
+            if not isinstance(tag_attributes, dict):
+                malformed = True
+                continue
+            names = tag_attributes.get("name")
+            if not isinstance(names, dict):
+                malformed = True
+                continue
+            safe_tags.append(tag)
+        safe_attributes["tags"] = safe_tags
+
+    original_language = attributes.get("originalLanguage")
+    if original_language is not None and not isinstance(original_language, str):
+        safe_attributes["originalLanguage"] = None
+        malformed = True
+
+    links = attributes.get("links")
+    if links is not None and not isinstance(links, dict):
+        safe_attributes["links"] = {}
+        malformed = True
+    elif isinstance(links, dict):
+        safe_links = {
+            key: value
+            for key, value in links.items()
+            if isinstance(key, str) and isinstance(value, str)
+        }
+        if len(safe_links) != len(links):
+            malformed = True
+        safe_attributes["links"] = safe_links
+
+    translated_languages = attributes.get("availableTranslatedLanguages", [])
+    if not isinstance(translated_languages, list):
+        safe_attributes["availableTranslatedLanguages"] = []
+        malformed = True
+
+    raw_relationships = item.get("relationships", [])
+    safe_relationships: list[dict[str, Any]] = []
+    if not isinstance(raw_relationships, list):
+        malformed = True
+    else:
+        for relationship in raw_relationships:
+            if not isinstance(relationship, dict):
+                malformed = True
+                continue
+            if relationship.get("type") != "cover_art":
+                continue
+            relation_attributes = relationship.get("attributes")
+            file_name = (
+                relation_attributes.get("fileName")
+                if isinstance(relation_attributes, dict)
+                else None
+            )
+            if (
+                not isinstance(file_name, str)
+                or not file_name
+                or file_name != file_name.strip()
+                or "/" in file_name
+                or "\\" in file_name
+                or any(ord(character) < 32 for character in file_name)
+            ):
+                malformed = True
+                continue
+            safe_relationships.append(
+                {"type": "cover_art", "attributes": {"fileName": file_name}}
+            )
+
+    mapped = map_mangadex_manga(
+        {
+            "id": manga_id,
+            "type": "manga",
+            "attributes": safe_attributes,
+            "relationships": safe_relationships,
+        }
+    )
+    if not isinstance(mapped.get("title"), str) or mapped["title"] == "Unknown":
+        return None, metadata, True
+    return mapped, metadata, malformed
+
+
+def _normalize_related_records(
+    payload: object, source_id: str
+) -> tuple[
+    list[tuple[str | None, str, str]], Literal["complete", "partial", "unknown"]
+]:
+    if not _successful_response_envelope(payload, {"collection", "entity"}):
+        return [], "unknown"
+    assert isinstance(payload, dict)
+    response_type = payload.get("response")
+    entity_shape = response_type == "entity"
+    if entity_shape:
+        entity = payload.get("data")
+        if (
+            not isinstance(entity, dict)
+            or entity.get("type") != "manga"
+            or _canonical_uuid(entity.get("id")) != source_id
+            or not isinstance(entity.get("relationships"), list)
+        ):
+            return [], "unknown"
+        data = entity["relationships"]
+    else:
+        data = payload.get("data")
+        if not isinstance(data, list):
+            return [], "unknown"
+
+    total = payload.get("total")
+    status: Literal["complete", "partial", "unknown"] = "complete"
+    if not entity_shape and "total" not in payload:
+        status = "partial"
+    elif not entity_shape and (
+        not isinstance(total, int)
+        or isinstance(total, bool)
+        or total < 0
+        or total != len(data)
+    ):
+        status = "partial"
+    if len(data) > _MAX_RELATED_RECORDS:
+        status = "partial"
+    if "offset" in payload:
+        offset = payload["offset"]
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset != 0:
+            status = "partial"
+    if "limit" in payload:
+        limit = payload["limit"]
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or not 1 <= limit <= _MAX_RELATED_RECORDS
+            or len(data) > limit
+        ):
+            status = "partial"
+
+    normalized_by_key: dict[tuple[str, str], str | None] = {}
+    seen: set[tuple[str, str]] = set()
+    for relation in data[:_MAX_RELATED_RECORDS]:
+        if not isinstance(relation, dict):
+            status = "partial"
+            continue
+        if relation.get("type") == "manga_relation":
+            relation_id = _canonical_uuid(relation.get("id"))
+            attributes = relation.get("attributes")
+            relation_type = (
+                attributes.get("relation") if isinstance(attributes, dict) else None
+            )
+            relationships = relation.get("relationships")
+            targets = (
+                [
+                    value
+                    for value in relationships
+                    if isinstance(value, dict) and value.get("type") == "manga"
+                ]
+                if isinstance(relationships, list)
+                else []
+            )
+            target_id = (
+                _canonical_uuid(targets[0].get("id")) if len(targets) == 1 else None
+            )
+        elif relation.get("type") == "manga":
+            # Some observed responses embed the target with a ``related`` field.
+            relation_id = None
+            relation_type = relation.get("related")
+            target_id = _canonical_uuid(relation.get("id"))
+        else:
+            relation_resource_type = relation.get("type")
+            if entity_shape and relation_resource_type in {
+                "author",
+                "artist",
+                "cover_art",
+                "creator",
+            }:
+                continue
+            status = "partial"
+            continue
+        if (
+            (relation.get("type") == "manga_relation" and relation_id is None)
+            or not isinstance(relation_type, str)
+            or relation_type not in _MANGA_RELATION_TYPES
+            or target_id is None
+            or target_id == source_id
+        ):
+            status = "partial"
+            continue
+        key = (target_id, relation_type)
+        if key in seen:
+            previous_id = normalized_by_key[key]
+            if relation_id is not None and (
+                previous_id is None or relation_id < previous_id
+            ):
+                normalized_by_key[key] = relation_id
+            continue
+        seen.add(key)
+        normalized_by_key[key] = relation_id
+    normalized = [
+        (relation_id, target_id, relation_type)
+        for (target_id, relation_type), relation_id in normalized_by_key.items()
+    ]
+    normalized.sort(key=lambda value: (value[1], value[2], value[0] or ""))
+    return normalized, status
+
+
+def _validate_bulk_hydration(
+    payload: object, requested_count: int
+) -> tuple[list[object], Literal["complete", "partial", "unknown"]]:
+    if not _successful_response_envelope(payload, {"collection"}):
+        return [], "unknown"
+    assert isinstance(payload, dict)
+    items = payload.get("data")
+    if not isinstance(items, list):
+        return [], "unknown"
+    if len(items) > _MAX_RELATED_RECORDS or len(items) > requested_count:
+        return [], "partial"
+
+    if "total" in payload:
+        total = payload["total"]
+        if (
+            not isinstance(total, int)
+            or isinstance(total, bool)
+            or total < 0
+            or total != len(items)
+            or total > requested_count
+        ):
+            return [], "partial"
+    if "offset" in payload:
+        offset = payload["offset"]
+        if not isinstance(offset, int) or isinstance(offset, bool) or offset != 0:
+            return [], "partial"
+    if "limit" in payload:
+        limit = payload["limit"]
+        if (
+            not isinstance(limit, int)
+            or isinstance(limit, bool)
+            or limit != requested_count
+            or limit > _MAX_RELATED_RECORDS
+            or len(items) > limit
+        ):
+            return [], "partial"
+    return items, "complete"
 
 
 @dataclass(slots=True)
@@ -557,6 +955,202 @@ class ChapterCatalogService:
     def __init__(self, client: MangaDexClient, cache: SimpleCache) -> None:
         self._client = client
         self._cache = cache
+
+    async def get_related_works(
+        self, manga_id: str, user_age: int | None
+    ) -> RelatedMangaWorksResponse:
+        """Return directed relations whose destinations pass current access checks.
+
+        Relation resources are shared-cacheable; destination authorization and
+        metadata are deliberately fetched and evaluated on every request. One
+        monotonic deadline bounds the optional relation and bulk-hydration phase.
+        """
+        source_id = _canonical_uuid(manga_id)
+        if source_id is None:
+            return RelatedMangaWorksResponse(
+                mangaId=manga_id, data=[], coverage="unknown"
+            )
+
+        try:
+            source_payload = await self._client.get_manga(source_id)
+        except Exception as error:
+            status_code = getattr(getattr(error, "response", None), "status_code", None)
+            if status_code in {403, 404}:
+                raise RelatedMangaSourceAccessError(status_code) from error
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+
+        if not _successful_response_envelope(source_payload, {"entity"}):
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+        assert isinstance(source_payload, dict)
+        if "data" not in source_payload:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+        source_item = source_payload["data"]
+        if source_item is None:
+            raise RelatedMangaSourceAccessError(404)
+        if not isinstance(source_item, dict):
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+        if _canonical_uuid(source_item.get("id")) != source_id:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+        source_metadata = _manga_authorization_metadata(source_item)
+        if source_metadata is None:
+            raise RelatedMangaSourceAccessError(404)
+        if not _metadata_allows_access(source_metadata, user_age):
+            raise RelatedMangaSourceAccessError(403)
+
+        timeout_seconds = min(
+            _RELATED_PHASE_TIMEOUT_SECONDS,
+            max(float(settings.request_timeout_seconds), 0.0),
+        )
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout_seconds
+        cache_key = f"{_RELATED_CACHE_PREFIX}{source_id}"
+        cached = self._cache.get(cache_key)
+        cache_hit = isinstance(cached, dict)
+        if cache_hit:
+            relation_payload: object = cached
+        else:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return RelatedMangaWorksResponse(
+                    mangaId=source_id, data=[], coverage="unknown"
+                )
+            try:
+                relation_payload = await asyncio.wait_for(
+                    self._client.get_manga_relations(source_id), timeout=remaining
+                )
+            except TimeoutError:
+                return RelatedMangaWorksResponse(
+                    mangaId=source_id, data=[], coverage="unknown"
+                )
+            except Exception:
+                return RelatedMangaWorksResponse(
+                    mangaId=source_id, data=[], coverage="unknown"
+                )
+
+        records, coverage = _normalize_related_records(relation_payload, source_id)
+        if (
+            not cache_hit
+            and coverage == "complete"
+            and len(_canonical_json(relation_payload).encode("utf-8"))
+            <= _MAX_CACHE_ENTRY_BYTES
+        ):
+            self._cache.set(cache_key, relation_payload)
+        if not records:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage=coverage
+            )
+
+        target_ids = sorted({target_id for _, target_id, _ in records})
+        remaining = deadline - loop.time()
+        if remaining <= 0:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="partial"
+            )
+        try:
+            hydrated = await asyncio.wait_for(
+                self._client.get_manga_list_by_ids(target_ids), timeout=remaining
+            )
+        except TimeoutError:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="partial"
+            )
+        except Exception:
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+        raw_items, bulk_coverage = _validate_bulk_hydration(
+            hydrated, requested_count=len(target_ids)
+        )
+        if bulk_coverage == "unknown":
+            return RelatedMangaWorksResponse(
+                mangaId=source_id, data=[], coverage="unknown"
+            )
+
+        allowed: dict[str, dict[str, Any]] = {}
+        requested = set(target_ids)
+        grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        integrity_partial = bulk_coverage == "partial"
+        for item in raw_items:
+            if not isinstance(item, dict):
+                integrity_partial = True
+                continue
+            item_id = _canonical_uuid(item.get("id"))
+            if item_id is None or item_id not in requested:
+                integrity_partial = True
+                continue
+            grouped[item_id].append(item)
+
+        for target_id, destination_records in grouped.items():
+            normalized_records: list[tuple[tuple[str, str | None], dict[str, Any]]] = []
+            malformed_destination = False
+            for item in destination_records:
+                mapped, authorization, malformed = _map_related_manga_item(
+                    item, target_id
+                )
+                malformed_destination = malformed_destination or malformed
+                if mapped is None or authorization is None:
+                    malformed_destination = True
+                    continue
+                normalized_records.append((authorization, mapped))
+
+            if malformed_destination:
+                integrity_partial = True
+            if not normalized_records or malformed_destination:
+                continue
+
+            authorization_values = {item[0] for item in normalized_records}
+            public_values = {
+                (
+                    item[1].get("title"),
+                    item[1].get("coverUrl"),
+                    item[1].get("demographic"),
+                    item[1].get("contentRating"),
+                    item[1].get("status"),
+                    item[1].get("originalLanguage"),
+                )
+                for item in normalized_records
+            }
+            if len(authorization_values) != 1 or len(public_values) != 1:
+                integrity_partial = True
+                continue
+            authorization = normalized_records[0][0]
+            if _metadata_allows_access(authorization, user_age):
+                allowed[target_id] = normalized_records[0][1]
+
+        result: list[RelatedMangaWork] = []
+        for relation_id, target_id, relation_type in records:
+            manga = allowed.get(target_id)
+            if manga is None:
+                continue
+            result.append(
+                RelatedMangaWork(
+                    relationResourceId=relation_id,
+                    mangaId=target_id,
+                    relationType=relation_type,
+                    direction="source_to_related",
+                    title=manga["title"],
+                    coverUrl=manga.get("coverUrl"),
+                    demographic=manga.get("demographic"),
+                    contentRating=manga["contentRating"],
+                    status=manga.get("status"),
+                    originalLanguage=manga.get("originalLanguage"),
+                )
+            )
+        if integrity_partial:
+            coverage = "partial"
+        return RelatedMangaWorksResponse(
+            mangaId=source_id, data=result, coverage=coverage
+        )
 
     async def get_catalog(
         self,

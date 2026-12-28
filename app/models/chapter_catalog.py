@@ -106,3 +106,26 @@ class ChapterCatalogResponse(BaseModel):
     coverage: ChapterCatalogCoverage
     identity: ChapterCatalogIdentity
     availabilityCoverage: ChapterLanguageCoverage | None = None
+
+
+class RelatedMangaWork(BaseModel):
+    """One authorized, directed MangaDex relationship and native target metadata."""
+
+    relationResourceId: str | None = None
+    mangaId: str
+    relationType: str
+    direction: Literal["source_to_related"]
+    title: str
+    coverUrl: str | None = None
+    demographic: str | None = None
+    contentRating: str
+    status: str | None = None
+    originalLanguage: str | None = None
+
+
+class RelatedMangaWorksResponse(BaseModel):
+    """Bounded related works without counts that could reveal filtered targets."""
+
+    mangaId: str
+    data: list[RelatedMangaWork]
+    coverage: Literal["complete", "partial", "unknown"]

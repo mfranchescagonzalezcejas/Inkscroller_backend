@@ -1,6 +1,6 @@
 # INK-298 — MangaDex chapter catalog
 Branch: `feat/298-mangadex-chapter-catalog` · Baseline: `0e3b3fcaa8574e640b208369bb94c353c36b33b5` · Delivery: local candidate, no commit · Runner: `pytest`
-Scope: WU3.1 metadata, WU3.2 language-independent MangaDex chapter catalog, and WU3.3 language-specific release availability; persistent progress remains deferred as specified in S5 and S6.
+Scope: WU3.1 metadata, WU3.2 language-independent MangaDex chapter catalog, WU3.3 language-specific release availability, and WU3.4 directed related-work metadata; persistent progress remains deferred as specified in S5 and S6.
 
 ## Specs
 
@@ -38,6 +38,15 @@ Request and cache plan: re-use `MangaDexClient.get_chapters` and its existing ra
 
 Checks: all 22 user-requested WU3.3 cases, including no-language WU3.2 parity/no extra feed request, exact and conservative associations, dual modes, URL validation, confirmed absence versus partial/failed evidence, pagination/request bounds, cache isolation, age/demographic warm-cache access, OpenAPI and legacy routes. Add a RED assertion before source implementation; use only synthetic fixtures and the already-recorded audit evidence. No external requests, dependency installs, migration, persistent progress, or WU3.4.
 
+### S7 — WU3.4 MangaDex related-work metadata
+Authorized scope: additive dedicated `GET /chapters/manga/{manga_id}/related-works`, its response model, one MangaDex relationship-resource client method, bounded normalization and destination hydration, source/destination authorization, cache behavior, hermetic tests, and this ODD log. Preserve existing routes and their contracts. Return directed records with nullable `relationResourceId` (null when the observed direct manga-relationship shape has no relation resource UUID), exact target `mangaId`, `relationType`, `direction: "source_to_related"`, title, cover URL and existing native demographic/content-rating/status/original-language metadata. Never infer reverse relations or coalesce distinct target UUIDs. Response envelope is `{mangaId, data, coverage}`; it intentionally contains no totals or counts that can disclose filtered destinations.
+
+Relationship records must have canonical UUIDs, `type: "manga_relation"`, one `manga` target relationship, and an allowlisted relation type. Reject malformed records, wrong resource type, self-links, and unknown types; deduplicate by target UUID plus relation type. Relationship-resource UUID is not target-manga UUID. Require valid destination content-rating and demographic fields and reapply the existing age/demographic policy on every response. Check source access before the relationship cache and reject missing/malformed source authorization metadata. Do not retain user-specific decisions or destination metadata in shared cache.
+
+Bounds: at most 100 relation records/candidate UUIDs and one existing `get_manga_list_by_ids` request (its maximum is 100). A candidate cap or incomplete relation collection returns `partial`; malformed/failed source, relationship, or hydration evidence returns `unknown` where no safe positive result can be produced. Cache only a complete raw relationship collection of at most 2 MiB under the source UUID and shared 300-second/1,000-entry SimpleCache policy. Hydrate and authorize destination metadata on every request, including warm relationship-cache hits. Logical cold budget: the route's existing access check (up to two manga lookups), one strict raw source metadata lookup, one relation lookup, and one destination bulk lookup; warm relation-cache budget omits only the relation lookup. No per-destination fetches, statistics, chapters, Jikan, recursive expansion, or language calls.
+
+Checks: directed/duplicate/malformed/self/unknown/wrong-resource relations; UUID separation; missing/restricted/malformed destinations; cross-age warm-cache isolation in both population orders; distinct target identities; partial/error upstream behavior; max candidate/bulk calls; cache admission; HTTP/OpenAPI and legacy routes; no enrichment or recursion. RED before source implementation, then GREEN; full repository gates and native RDD assessment.
+
 ## Tasks
 - T1 (S1) — inline — completed — WU3.1 committed at `5882f9ecf82e56b05e33fd53da10c6fef56a352c`, tree `70f3044a2d548f6fb9b38ef6f3021bff2a91335b`; final validation and RDD assessment recorded in L7; Risk: none; commit: `5882f9ecf82e56b05e33fd53da10c6fef56a352c`.
 - T2 (S2) — inline — completed — initial WU3.1 design proposal retained as historical context; WU3.3 allocation corrected by S5/L8; commit: none.
@@ -45,6 +54,7 @@ Checks: all 22 user-requested WU3.3 cases, including no-language WU3.2 parity/no
 - T4 (S4) — inline — completed — one global aggregate request, defensive normalization/reconciliation, shared-cache service and gated paginated endpoint; 56 focused tests pass; Risk: item 2 (new route preserves existing age/content access controls); commit: none.
 - T5 (S3-S4) — inline — completed — WU3.2 verified checkpoint `648ff42eea757e3e6733261760654c0466e60444` / tree `a6807f3aaf27f1f5c947f0e9104ad19d3cf9a430`; 441 tests, 87.07% coverage, residual gates PASS, RDD medium/under_budget/review_due=false; commit: `648ff42eea757e3e6733261760654c0466e60444`.
 - T6 (S6) — inline — completed — language-specific release availability shipped as additive enrichment; focused RED/GREEN and all required repository gates passed; Risk: none (optional query/response fields preserve existing consumers; pagination is sequential and covered by deterministic tests); commit: none.
+- T7 (S7) — inline — partial; C1–C7 corrections and functional gates pass, final independent terminal verification and RDD are deferred as instructed — dedicated related-work endpoint with canonical directed relation normalization, raw relation cache and per-response bulk destination authorization; Risk: item 2 (both source and destination access decisions must fail closed); commit: none.
 
 ## Log
 ### L1 — User request (verbatim)
@@ -715,3 +725,412 @@ The catalog-only monotonic feed deadline is 8 seconds, capped by configured appl
 External URL validation now rejects explicit empty ports, whitespace, backslashes, ASCII controls/DEL, malformed hosts/ports, credentials and unsupported schemes while preserving valid HTTP(S), IDN, IPv4/IPv6 and percent-encoded paths; it performs no network operation. Release normalization rejects contradictory resource type/manga ownership metadata when supplied. Malformed chapter/volume evidence cannot authorize pair fallback. Association now indexes resolved entries by catalog key, chapter, volume/chapter pair and UUID membership; existing fixtures plus a 300-entry synthetic catalog preserve expected association output, with no flaky timing threshold. No identity algorithm or legacy route changed.
 
 Quality: Ruff check/format and mypy passed; full pytest passed (475, 4 existing warnings, 87.54% coverage; 75% required); the final focused service/API rerun passed (60, 1 existing warning, 16 subtests). Final diff checks and fresh native RDD assessment are run after this log append. Remaining limitation: the feed deadline bounds only optional release collection, not access checks, aggregate lookup or total endpoint latency.
+
+### L16 — WU3.4 implementation and verification
+#### User request (verbatim)
+Implement INK-298 WU3.4 — MangaDex related-work metadata.
+
+BASELINE
+Repository: /home/merce/01_Projects/Inkscroller_backend
+Branch: feat/298-mangadex-chapter-catalog
+HEAD: c5d5dce91b99df8b4a48a7e8d083e3714bf6c734
+Tree: 6afeb96d2f8f4b246bfcd9f90dd349033ad291f7
+Worktree must be clean.
+
+OBJECTIVE
+Implement normalized directed MangaDex related works, with exact UUID identity, bounded bulk hydration and fail-closed authorization for both source and destination.
+
+CONTRACT
+Inspect existing architecture and choose the smallest compatible additive API contract.
+Prefer a dedicated related-works endpoint rather than introducing mandatory enrichment into existing detail/search/list/library requests.
+Document the selected route and schema. Preserve existing contracts.
+Return only authorized related works, their explicit relation type and direction, and useful existing native manga metadata.
+Never expose restricted destination UUIDs, relation types, titles, covers, counts or placeholders.
+Do not invent inverse relationships.
+
+IMPLEMENTATION
+Reuse native MangaDex relationship evidence where appropriate. Distinguish relationship-resource UUID from target manga UUID. Support observed MangaDex relationship shapes without conflating them. Validate canonical UUIDs, target resource type, relation type and direction. Reject self-links, malformed records and unknown relation types conservatively. Deduplicate by target UUID and relation type.
+Preserve distinct adaptations, including King's Avatar 2015 and King's Avatar 2020. Preserve independently observed directed relations: One Piece Kids adapted_from One Piece; One Piece spin_off One Piece Kids.
+Use existing bounded MangaDex bulk methods. No per-destination requests, N+1, statistics calls, chapter calls, Jikan calls or recursive expansion. Bound candidate count, pagination, request count, cache admission and optional enrichment latency. Document selected limits and partial/unknown semantics. Do not silently report truncated or failed upstream results as complete.
+Reuse existing access policy for source and destination, including age and demographic restrictions. Verify source authorization before reading the related-work cache. Reapply destination authorization on every response, including warm cache hits. Missing or malformed authorization metadata must fail closed. Do not cache user-specific authorization decisions globally. No user identifiers in shared cache keys or logs. Preserve existing source 403/404 semantics.
+Reuse existing MangaDex client, rate limiter, retry policy, dependency injection, cache and mapper conventions. Keep Jikan disabled in DEV and do not change provider configuration. Do not alter chapter identity, catalog or availability behavior. Avoid broad refactors.
+
+TESTS — RED FIRST, THEN GREEN
+Cover valid directed relations; same destination with multiple types; duplicates; malformed UUIDs/self-links; unknown types/wrong resource type; relation-resource versus destination UUID; missing destination; distinct adaptations; partial bulk; malformed destination authorization; upstream timeout, 429 and 5xx; bounded requests; cache admission and cold/warm reuse. Security tests: source denial before cache access; destination isolation across allowed/denied users in both cache population orders; no restricted destination data or counts in serialized responses. Contract tests: HTTP/OpenAPI; unchanged legacy contracts; no per-destination fetches; no optional enrichment calls; no recursive expansion; cancellation where optional deadlines are introduced.
+
+QUALITY AND EVIDENCE
+Activate venv and run Ruff check, Ruff format check, mypy, full pytest coverage (>=75%), focused regression suite, `git diff --check` and `git diff --cached --check`. Append ODD evidence with RED/GREEN, chosen contract, request budgets, security policy, limitations and residual risks. Run fresh native RDD assessment using supported Gentle AI commands. If review is due, stop for consent before START; otherwise do not invoke START. Do not change RDD settings or fabricate receipts. Stop with the candidate unstaged for independent terminal validation.
+
+#### Implementation findings
+Selected the additive `GET /chapters/manga/{manga_id}/related-works` route; it returns `{mangaId,data,coverage}` and no public totals/counts. Entries expose the MangaDex relationship-resource UUID separately from exact target manga UUID, explicit relation type and only the source-to-related direction. Existing mapped title/cover and native demographic, content rating, status and original-language fields provide destination metadata. Legacy catalog/detail/list/library routes are unchanged.
+
+TDD RED: before implementation, `venv/bin/python -m pytest -q tests/services/test_manga_related_works.py` failed with six `AttributeError` failures because `ChapterCatalogService.get_related_works` did not exist. GREEN: after implementation, focused related-work, catalog API and MangaDex client tests passed (36 passed, one existing `asyncio_mode` warning). The source client uses one `/manga/{uuid}/relation` request with existing shared transport/rate limiter/retry. Normalization requires canonical lowercase UUIDs, a `manga_relation` resource, one `manga` target, and a known relation type; self-links and malformed/unknown records are rejected. Dedupe key is `(target UUID, relation type)`. The relation cache is source UUID-only, TTL 300 seconds/LRU 1,000, and admits only complete raw payloads <=2 MiB. Up to 100 records/target IDs are processed; over-cap and inconsistent collections are `partial`. A single bulk `get_manga_list_by_ids` hydrates destinations; raw destination authorization fields are validated and gated on every request, never cached. Strict raw source metadata is rechecked before relationship-cache access. Restricted or missing destinations are omitted with no UUID, type, title, cover, count, or placeholder. Failed source/relationship/hydration calls return empty `unknown` evidence. No statistics, chapter, Jikan, recursive or per-destination calls.
+
+Evidence source: supplied checkpoint/audit/access SHA256SUMS inventories verified; no network probe was repeated. Baseline branch, HEAD, tree and initial clean worktree matched the request. Baseline full suite: 475 passed, 87.54% coverage. Both evidence-derived forms are normalized independently: `manga_relation` resource with relation attribute and target relationship, and manga entity relationships carrying `related`; the latter returns null relation-resource UUID rather than conflating it with the target UUID. Tests use the recorded One Piece Kids and One Piece UUIDs and the exact `adapted_from` resource UUID, plus the distinct recorded King's Avatar 2015/2020 UUIDs. Full gates, final diff sizes, and native RDD assessment are recorded below after they run. Residual risk: MangaDex relationship type compatibility is intentionally allowlisted; newly introduced upstream relation types are omitted and mark collection partial until explicitly reviewed. Access lookup and MangaDex request retry budgets remain governed by their existing services. No user-specific authorization decision is stored in shared cache.
+
+#### Verification and budget
+Focused regression command `venv/bin/python -m pytest -q tests/services/test_manga_related_works.py tests/api/chapters/test_chapters_catalog.py tests/sources/test_mangadex_client.py`: PASS, 41 passed, one existing `asyncio_mode` warning and 3 subtests. RED was the six missing-method failures recorded above. Final GREEN/full functional suite: 497 passed, 4 existing warnings, 87.57% coverage (75% required). `ruff check app/ main.py tests/`: PASS; `ruff format --check app/ main.py tests/`: PASS (74 files); `mypy app/ main.py`: PASS (38 source files). Warnings remain the existing unknown pytest `asyncio_mode` option and Pydantic `__fields_set__` deprecation. The full suite includes legacy chapter/catalog/API behavior.
+
+Related-work request budget is unpaginated because the MangaDex relation resource is a single collection: at most 100 relation records and one destination bulk request of at most 100 IDs. Incomplete totals or the 100-record cap yield `partial`; invalid response shape/upstream failure yields `unknown` and no unsafe destination metadata. Relation raw payload cache admission is limited to 2 MiB; shared cache remains 300-second TTL/1,000-entry LRU. Each request reruns route source access, a strict raw-source check before relation-cache access, and one destination bulk hydration/authorization; warm relation cache removes just the relation request. Cold maximum is 5 MangaDex logical operations (route manga metadata/statistics when uncached, strict source metadata, relation collection, destination bulk); warm relation-cache maximum is 4. Existing MangaDex retry policy may attempt a logical request up to four times (theoretical maxima 20 cold and 16 warm HTTP attempts). There is no new optional deadline; caller cancellation propagates.
+
+Diff at this checkpoint: production `app/` 4 files, 328 insertions/2 deletions; tests 3 files including the new service suite, 505 insertions; ODD evidence is recorded in this document. `git diff --check` and `git diff --cached --check` passed. Fresh native assessment (Gentle AI 5.4.0, mode on/global) returned `risk: high`, `review_due: true`, reason `high_risk`, with `executable_change` and escalation item 2. The user authorized START, then granted the exact candidate-scoped consent. Native review selected one reliability lens; its final capture approved and exact acknowledgement burned authority for target `sha256:9fd50c3795faebb73b31098c600975c6eec33b5df780d6f591b9e130e4c34b1b`. Independent verification was attempted but did not reach probes: the first scratch setup hit temp quota and the one corrected setup failed cross-filesystem hard-linking. No independent behavior verdict is claimed; the candidate needs independent terminal validation. This ODD correction changes the candidate after acknowledgement, so a fresh native assessment is required and any new START awaits separate consent. No source was changed after the acknowledged candidate; current candidate remains unstaged. Residual limitation: relation type allowlist is intentionally conservative; unknown future types are rejected/partial. Upstream no-return semantics and denied/missing destinations are omitted without a public count or placeholder.
+
+### L17 — WU3.4 consolidated residual defect correction
+#### User request (verbatim)
+# INK-298 WU3.4 — Consolidated residual defect correction
+
+Implement the final corrective block for WU3.4 using the independently verified terminal evidence. Do not restart the implementation or broaden the scope.
+
+## BASELINE
+
+Repository: `/home/merce/01_Projects/Inkscroller_backend`
+
+Branch: `feat/298-mangadex-chapter-catalog`
+
+HEAD: `c5d5dce91b99df8b4a48a7e8d083e3714bf6c734`
+
+HEAD tree: `6afeb96d2f8f4b246bfcd9f90dd349033ad291f7`
+
+The existing WU3.4 candidate is unstaged and consists of seven modified tracked files and one intended untracked test file.
+
+Preserve all existing candidate changes.
+
+Evidence directories:
+
+- Inspection: `/home/merce/.local/state/devdigi-validation/ink-298-wu34.oDoYrR3g`
+- Independent probes: `/home/merce/.local/state/devdigi-validation/ink-298-wu34.oDoYrR3g/security.iGQrXMFk`
+
+Verify both SHA256SUMS inventories before editing.
+
+Previous quality results:
+
+- Full suite: 497 passed, 87.57% coverage.
+- Independent focused rerun: 41 passed, 3 subtests.
+- Independent security gate: FAIL.
+- Failed probes: 13.
+- Observations: 1.
+
+Read the existing implementation, authorization policy, ODD records and independent security-probes.txt.
+
+Do not repeat live upstream probes.
+
+## C1 — Contradictory destination authorization
+
+Confirmed failures:
+
+- CONFLICTING_DESTINATION_REVERSE_False
+- CONFLICTING_DESTINATION_REVERSE_True
+
+The current implementation accepts an authorized record even when another record for the same UUID contains contradictory authorization metadata.
+
+Correct this using a bounded, order-independent validation pass before mapping or serialization.
+
+Requirements:
+
+- Group requested destination records by canonical UUID.
+- Validate authorization metadata for all records associated with each destination.
+- Conflicting ratings, conflicting normalized demographics, or malformed authorization metadata must prevent that destination from being exposed.
+- A valid record must never override a contradictory or malformed authorization record.
+- Identical valid duplicates may be deduplicated.
+- Explicit null and the supported `none` demographic representation must be normalized consistently.
+- Preserve other independently valid destinations when safe.
+- Do not expose rejected destination UUIDs, relation IDs, relation types, titles, covers, counts or placeholders.
+- Do not cache authorization decisions.
+- Reject structurally oversized bulk responses rather than silently accepting a prefix that could conceal contradictory records.
+
+Test both duplicate orders, guest/minor/adult requests, malformed-plus-valid duplicates, conflicting demographics and warm relation-cache behavior.
+
+## C2 — Explicit null demographic compatibility
+
+Confirmed failures:
+
+- NULL_DEMOGRAPHIC_None_safe
+- NULL_DEMOGRAPHIC_12_safe
+- NULL_DEMOGRAPHIC_16_safe
+- NULL_DEMOGRAPHIC_18_safe
+- NULL_DEMOGRAPHIC_18_suggestive
+- NULL_DEMOGRAPHIC_18_erotica
+
+Distinguish:
+
+- Explicit `publicationDemographic: null`: legitimate unspecified demographic.
+- Supported string `none`: normalize to None.
+- Missing demographic field: invalid authorization evidence.
+- Unknown strings or malformed values: invalid authorization evidence.
+
+Apply the existing `can_access_content` and `can_access_demographic` policy after strict validation.
+
+Content rating must remain present, recognized and valid. Do not allow missing/null ratings through the new strict gate.
+
+Apply the correction to both source and destination authorization.
+
+Test the complete guest/12/16/18 age matrix with safe, suggestive, erotica and pornographic ratings, including explicit null, none, named, missing and malformed demographics.
+
+Do not modify app/core/age.py or relax authorization elsewhere.
+
+## C3 — Failed upstream envelopes
+
+Confirmed failures:
+
+- ERROR_SOURCE_ENVELOPE
+- ERROR_RELATION_ENVELOPE
+- ERROR_DESTINATION_ENVELOPE
+
+Explicit failed upstream envelopes must never authorize data.
+
+Validate supplied result/response metadata consistently for source, relation and destination responses.
+
+Requirements:
+
+- Source error: fail closed before relation-cache access.
+- Relation error: empty unknown response, no hydration and no cache admission.
+- Destination error: empty unknown response, no destination serialization.
+- Do not accept apparent valid records inside explicitly failed envelopes.
+- Preserve supported existing response shapes and compatibility with fixtures that legitimately omit optional envelope fields.
+- Preserve established source 403/404 behavior for denied and missing manga.
+- Distinguish upstream operational failure from a confirmed missing source.
+
+Test malformed and contradictory envelope metadata, including warm-cache source failures.
+
+## C4 — Bulk completeness and bounds
+
+Confirmed failure:
+
+- INCONSISTENT_BULK_COVERAGE
+
+Validate supplied total, offset, limit, collection shape and bounded record counts.
+
+Do not report explicitly inconsistent or truncated hydration responses as complete.
+
+Retain independently verified authorized positives only when the response is sufficiently trustworthy and contradictory authorization evidence cannot be concealed by truncation.
+
+Preserve the single bounded bulk request of at most 100 target UUIDs.
+
+No pagination expansion, per-destination fetches, recursive expansion or additional enrichment calls.
+
+Document partial versus unknown semantics.
+
+## C5 — Malformed destination metadata
+
+Confirmed failure:
+
+- MALFORMED_METADATA_status — ValidationError
+
+Prevent malformed non-authorization metadata from crashing the entire related-works endpoint.
+
+Validate and normalize optional metadata conservatively using existing mapper/model conventions.
+
+If a destination cannot be mapped safely, omit it without exposing its identifiers or generating a misleading placeholder.
+
+Do not weaken authorization checks.
+
+Test malformed status, title, altTitles, tags, description, original language, cover relationships and other fields consumed by the mapper.
+
+A malformed destination must not prevent unrelated valid authorized destinations from being returned.
+
+Avoid blanket exception handling that hides programming errors. Caller cancellation must propagate.
+
+## C6 — Bounded optional phase latency
+
+Preventive correction, not an independently confirmed runtime failure.
+
+Introduce a single monotonic deadline for the optional relation-fetch and destination-hydration phase, after successful strict source authorization.
+
+Use an 8-second maximum, capped by the configured application request timeout, consistent with WU3.3.
+
+Requirements:
+
+- Deadline includes rate-limiter waits, retries, backoff and both optional upstream operations.
+- Do not allocate a separate full deadline to each operation.
+- Preserve the existing shared transport and retry policy.
+- Timeout must return safe unknown/partial evidence according to completed trustworthy work.
+- Never expose unverified destinations.
+- Never cache incomplete relation payloads.
+- A complete independently valid raw relation payload may retain its existing cache semantics.
+- Caller cancellation must propagate.
+- Document that this bounds the optional phase, not total endpoint latency or source authorization latency.
+
+Use controlled synthetic timeout tests without real eight-second sleeps.
+
+## C7 — Coverage privacy semantics
+
+Independent observation:
+
+MISSING_DESTINATION_COVERAGE: complete
+
+This observation is not automatically a defect.
+
+Define coverage as upstream collection/processing evidence, not the number of related works accessible to a particular user.
+
+Requirements:
+
+- A denied destination must not independently alter coverage.
+- Do not introduce denied/missing/filtered counts.
+- Do not reveal whether a specific omitted destination exists or is restricted.
+- A valid complete upstream response containing no accessible destinations may return an empty complete result.
+- Explicit transport, structural, truncation or integrity failures must not be represented as complete.
+- Coverage decisions must not depend on the caller's authorization outcome.
+- Test equivalent public response shapes for missing and restricted destinations under otherwise identical complete upstream evidence.
+- Test that an adult warming the cache does not change guest-visible coverage or expose restricted metadata.
+
+Preserve the existing response schema.
+
+## TDD AND VALIDATION
+
+Write focused regression tests first.
+
+Reproduce the 13 independently confirmed failures before correcting production code. Do not claim RED for preventive changes unless actually reproduced.
+
+After implementation:
+
+- Run the new focused tests.
+- Run the existing related-work, catalog API and MangaDex client regression suites.
+- Run Ruff check.
+- Run Ruff format check.
+- Run mypy.
+- Run full pytest with coverage >=75%.
+- Run git diff --check and git diff --cached --check.
+
+Use the existing venv and `python -m pytest`.
+
+Do not create a duplicate repository or virtual environment. Do not use cross-filesystem hard links. If scratch space is necessary, use a private directory under `$HOME/.local/state/devdigi-validation`.
+
+## ODD AND RDD
+
+Append a new L17 correction record to the existing ODD task.
+
+Preserve L1–L16 and historical evidence, including the failed independent security gate.
+
+Record:
+
+- All 13 confirmed failures.
+- C1–C7 implementation decisions.
+- Actual RED/GREEN evidence.
+- Final request and latency budgets.
+- Coverage/privacy semantics.
+- Quality results and remaining limitations.
+
+The earlier RDD acknowledgement belongs to a different candidate. Do not reuse it as approval of the corrected candidate.
+
+Do not invoke START, launch another review or request review consent during this correction block.
+
+Stop after functional validation with the candidate unstaged. The final complete-candidate RDD assessment and review will be coordinated separately after independent terminal verification.
+
+Do not modify RDD configuration, authority records or historical receipts.
+
+## SCOPE RESTRICTIONS
+
+Keep changes limited to WU3.4 production code, relevant tests and its ODD task.
+
+No changes to WU3.1–WU3.3 behavior, global age policy, persistent tracking, database schemas, Flutter, Kotlin, external providers, Jikan, dependencies, CI/CD or infrastructure.
+
+No external HTTP requests.
+
+No staging, commit, push, merge, deployment, reset, restore, checkout or stash.
+
+## RETURN
+
+Provide a consolidated report containing:
+
+1. C1–C7 results.
+2. Actual RED/GREEN results.
+3. Full quality gates and coverage.
+4. Authorization and privacy behavior.
+5. Final request and deadline budgets.
+6. Changed paths and diff statistics.
+7. ODD status.
+8. Remaining limitations.
+9. Final Git status.
+
+Stop with the corrected candidate unstaged.
+
+#### Correction evidence
+Both supplied SHA256SUMS inventories verified before editing. The independently supplied gate contained 13 failures and one observation; no upstream probe was repeated. Before production changes, `python -m pytest -q --tb=no tests/services/test_manga_related_works.py tests/api/chapters/test_chapters_catalog.py` returned 44 failed, 42 passed and 26 passing subtests, reproducing the confirmed C1–C5 failures and C6's absent deadline. C7's missing-versus-restricted coverage observation was already a pass and was treated as a privacy invariant, not a bug.
+
+C1: all raw bulk records are grouped by canonical target UUID before mapping. Every duplicate must have present, recognized authorization metadata; explicit null and string `none` normalize to the same unspecified demographic. Conflicting gate tuples, malformed gates, or inconsistent mapped public metadata poison that destination irrespective of record order. Identical valid duplicates deduplicate. A structurally oversized or contradictory bulk response is rejected as partial without hydrating a prefix.
+
+C2: source and destination both require a Manga resource with a present recognized `contentRating` and present `publicationDemographic`; the latter may be explicit null, `none`, or a recognized named value. Existing age functions apply only after strict field validation. `app/core/age.py` is unchanged.
+
+C3: supplied `result`/`response` metadata is checked for source, relation and bulk payloads. Failed envelopes return empty unknown evidence before cache/hydration/serialization. HTTP 403/404 source failures preserve those statuses; other source fetch failures return unknown and are not treated as missing. Valid success with a null source entity remains 404. Optional omitted envelope fields remain supported.
+
+C4: optional bulk `total`, `offset`, and `limit` are type/bounds/consistency checked against the one request (at most 100 IDs). Explicit mismatch or truncation discards untrusted bulk positives and reports partial; malformed or failed response shape reports unknown. There is no pagination expansion or per-destination call.
+
+C5: mapper inputs are normalized without changing the shared mapper. Invalid title/status or unrepresentable destination metadata is omitted; malformed collection/link/relationship shapes are normalized conservatively and mark coverage partial, while existing mapper-safe invalid scalar labels/year/reset values normalize to None. Other valid destinations survive. No blanket exception handler was added.
+
+C6: one monotonic 8-second optional-phase deadline, capped by `settings.request_timeout_seconds`, wraps the relation call and single bulk hydration; existing client retry/rate-limit work runs inside the same wait. Relation timeout is unknown; hydration timeout after a trustworthy relation snapshot is partial and may retain only the complete raw relation cache entry. `CancelledError` is not caught. The deadline excludes strict source authorization and does not guarantee total route latency.
+
+C7: coverage reflects upstream collection/processing integrity, never authorization outcomes. Missing and restricted targets under complete successful upstream evidence serialize identically as `{mangaId, data: [], coverage: "complete"}`. No hidden target fields or filtered counts are included. Adult-warm/guest-denied HTTP test uses the real service and shared cache.
+
+Focused GREEN: `python -m pytest -q tests/services/test_manga_related_works.py tests/api/chapters/test_chapters_catalog.py tests/sources/test_mangadex_client.py` passed (65 passed, 206 subtests, one existing warning). Full suite passed (521 tests, 86.97% coverage; >=75%). Ruff check passed; Ruff format check passed (74 files); mypy passed (38 source files). Existing warnings remain the unknown pytest `asyncio_mode` option and Pydantic `__fields_set__` deprecation. `git diff --check` and `git diff --cached --check` passed.
+
+Final WU3.4 request budget: cold source authorization is one existing MangaDex `get_manga` logical request; the optional phase has at most one relation request and one bulk hydration request, with no pagination. Warm relation-cache requests skip the relation request but always reauthorize source and destinations. Existing retry policy permits up to four HTTP attempts per logical call: theoretical maximum 12 cold and 8 warm attempts, with the two optional calls sharing an 8-second max phase deadline. Raw relation cache admission remains <=2 MiB and uses the existing 300-second/1,000-entry shared cache; authorization decisions and destination metadata are never cached.
+
+Unstaged changed paths remain the seven candidate tracked files plus the intended untracked related-work test. No network, staging, commit, push, merge, deployment or RDD START was performed during L17. The previous RDD acknowledgement is not cited as approval of this corrected candidate. Final-candidate RDD and independent review remain explicitly deferred for the separately coordinated post-terminal-verification step. Residual limitations: the conservative relation-type allowlist rejects future unrecognized types; the optional deadline does not bound source authorization or total endpoint latency; upstream payload byte parsing itself remains governed by the existing HTTP client rather than a new response-byte cap.
+
+### L18 — WU3.4 source identity binding correction
+#### User request (verbatim)
+INK-298 WU3.4 — Final targeted correction C8: bind source authorization to requested manga identity.
+
+Preserve the existing staged C1–C7 candidate. Do not reset, restore, discard, unstage or overwrite unrelated changes.
+
+Baseline:
+- Branch: feat/298-mangadex-chapter-catalog
+- HEAD: c5d5dce91b99df8b4a48a7e8d083e3714bf6c734
+- Current staged tree: f376016150a2bfacea0988b28f65e03efc0ef45d
+- Staged patch SHA256: 745f48ad510f740557393f2a3ba76d9817dd5f56a71c8d6f18062d17cdf59250
+
+Evidence:
+- /home/merce/.local/state/devdigi-validation/ink-298-wu34.oDoYrR3g/corrected.T6xeRsjB
+- /home/merce/.local/state/devdigi-validation/ink-298-wu34.oDoYrR3g/corrected.T6xeRsjB/rdd-preflight.H4c4z8YF
+
+Verify both SHA256SUMS inventories and exact staged identity before edits.
+
+Confirmed static finding:
+ChapterCatalogService.get_related_works validates source content rating and demographic through _manga_authorization_metadata(source_item), but does not bind source_item.id to the requested canonical source_id before authorization and relation-cache access.
+
+Implement C8 only:
+1. Require the upstream source entity to contain a valid canonical UUID matching the requested source_id.
+2. Reject missing, malformed, noncanonical or mismatched source identities before relation-cache access, relation retrieval or bulk hydration.
+3. Treat inconsistent upstream identity as an operational integrity failure: empty data with coverage unknown. Do not claim a confirmed missing source.
+4. Preserve confirmed 403/404 semantics, existing age/demographic rules, valid source behavior, destination authorization and C1–C7 protections.
+5. Do not expose the unexpected upstream UUID or metadata in the public response.
+6. Reuse existing canonical UUID validation. Avoid unrelated refactoring.
+
+TDD:
+- Establish RED with synthetic mismatched source UUID and otherwise valid safe authorization metadata.
+- Cover missing, malformed and noncanonical source UUIDs.
+- Cover cold and warm relation caches.
+- Assert no relation fetch, bulk hydration or relation-cache access on identity failure.
+- Include positive matching-source control.
+- Preserve existing source 403/404 behavior.
+- Run focused related-works tests and full regression suite.
+
+Quality gates:
+- Ruff check
+- Ruff format check
+- mypy
+- python -m pytest --cov=app --cov-report=term-missing tests/
+- Coverage >=75%
+- git diff --check
+- git diff --cached --check
+
+Append ODD L18 to odd/tasks/ink-298-mangadex-chapter-catalog.md. Preserve historical evidence, record C8 RED/GREEN and distinguish static finding from observed production exploitation.
+
+Keep the existing staged snapshot intact. Leave C8 modifications unstaged for independent inspection.
+
+No new dependencies, migrations, live upstream probes, broad refactoring or changes outside the existing candidate paths.
+
+Do not execute RDD assess, START, consent, acknowledgement, repair or authority mutations. The previously generated START belongs to the superseded candidate.
+
+No commit, push, merge, deployment, Jira, GitLab, Notion or PROD changes.
+
+Return a concise report with RED/GREEN evidence, quality results, changed paths, diff size, remaining limitations and Git status. Stop after implementation and validation.
+
+#### Correction evidence
+Before any C8 edit, both requested SHA256SUMS inventories passed. `git rev-parse HEAD`, `git write-tree`, and `sha256sum` of `git diff --cached` matched HEAD `c5d5dce91b99df8b4a48a7e8d083e3714bf6c734`, staged tree `f376016150a2bfacea0988b28f65e03efc0ef45d`, and staged patch SHA256 `745f48ad510f740557393f2a3ba76d9817dd5f56a71c8d6f18062d17cdf59250`.
+
+RED: `python -m pytest -q --tb=no tests/services/test_manga_related_works.py -k 'source_identity_mismatch or matching_canonical_source_identity'` produced 8 failing subtests (mismatched, missing, malformed and noncanonical source identity, each cold/warm) and 2 passes (one positive matching-source control). This reproduces the static data-path defect; it is not evidence of production exploitation. The previous confirmed source 403/404 tests remain part of the focused suite.
+
+GREEN: added the minimal source-ID binding using existing `_canonical_uuid` before source authorization metadata and before relation-cache access. Inconsistent identity returns empty `unknown` with only the requested `mangaId`; relation cache, relation retrieval and bulk hydration are untouched. A successful response with `data: null` remains a confirmed 404; explicit HTTP 403/404 remain mapped to their established statuses. Matching canonical source IDs retain existing behavior.
+
+Focused regression command passed (67 tests, 214 subtests, one existing warning). Full suite passed (523 tests, 86.99% coverage, four existing warnings; threshold >=75%). Ruff check passed; mypy passed (38 source files). Ruff format check initially identified the new test file as needing formatting; `ruff format` normalized only that unstaged test file and the subsequent format check passed (74 files). Final `git diff --check` and `git diff --cached --check` passed. C8-only unstaged diff is 167 insertions/0 deletions across `app/services/chapter_catalog_service.py`, `tests/services/test_manga_related_works.py`, and this ODD document. No external probes, dependency changes or RDD commands were performed. Staged C1–C7 identity remained unchanged through validation.

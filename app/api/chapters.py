@@ -15,11 +15,17 @@ from app.core.dependencies import (
     get_user_age,
     get_user_language,
 )
-from app.models.chapter_catalog import ChapterCatalogResponse
+from app.models.chapter_catalog import (
+    ChapterCatalogResponse,
+    RelatedMangaWorksResponse,
+)
 from app.models.chapter import Chapter, ChapterLanguagesResponse
 from app.models.home_chapter import HomeChapter
 from app.services.chapter_pages_service import ChapterPagesService
-from app.services.chapter_catalog_service import ChapterCatalogService
+from app.services.chapter_catalog_service import (
+    ChapterCatalogService,
+    RelatedMangaSourceAccessError,
+)
 from app.services.chapter_service import ChapterService
 from app.services.manga_service import MangaService
 
@@ -167,6 +173,24 @@ async def get_manga_chapter_catalog(
         offset=offset,
         language=normalized_language,
     )
+
+
+@router.get("/manga/{manga_id}/related-works", response_model=RelatedMangaWorksResponse)
+async def get_manga_related_works(
+    manga_id: UUID,
+    catalog_service: ChapterCatalogService = Depends(get_chapter_catalog_service),
+    user_age: int | None = Depends(get_user_age),
+) -> RelatedMangaWorksResponse:
+    """Return only currently authorized MangaDex related works."""
+    try:
+        return await catalog_service.get_related_works(str(manga_id), user_age)
+    except RelatedMangaSourceAccessError as error:
+        if error.status_code == 403:
+            raise HTTPException(
+                status_code=403,
+                detail="This manga is age-restricted",
+            ) from error
+        raise HTTPException(status_code=404, detail="Manga not found") from error
 
 
 def _is_valid_language_code(language: str) -> bool:
