@@ -28,6 +28,9 @@ class Manga(BaseModel):
     description: str | None = None
     coverUrl: str | None = None
     latestUploadedChapter: str | None = None
+    lastChapter: str | None = None
+    lastVolume: str | None = None
+    chapterNumbersResetOnNewVolume: bool | None = None
 
     demographic: str | None = None
     status: str | None = None

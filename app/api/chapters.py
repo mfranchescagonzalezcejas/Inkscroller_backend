@@ -2,19 +2,30 @@
 
 from typing import cast
 
+from uuid import UUID
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.core.age import CONTENT_AGE_LIMITS, can_access_content, can_access_demographic
 from app.core.dependencies import (
+    get_chapter_catalog_service,
     get_chapter_pages_service,
     get_chapter_service,
     get_manga_service,
     get_user_age,
     get_user_language,
 )
+from app.models.chapter_catalog import (
+    ChapterCatalogResponse,
+    RelatedMangaWorksResponse,
+)
 from app.models.chapter import Chapter, ChapterLanguagesResponse
 from app.models.home_chapter import HomeChapter
 from app.services.chapter_pages_service import ChapterPagesService
+from app.services.chapter_catalog_service import (
+    ChapterCatalogService,
+    RelatedMangaSourceAccessError,
+)
 from app.services.chapter_service import ChapterService
 from app.services.manga_service import MangaService
 
@@ -129,6 +140,71 @@ async def get_manga_chapter_languages(
         available=available,
         matched=matched,
         chapters=chapters,
+    )
+
+
+@router.get("/manga/{manga_id}/catalog", response_model=ChapterCatalogResponse)
+async def get_manga_chapter_catalog(
+    manga_id: UUID,
+    limit: int = Query(200, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    language: str | None = Query(None),
+    catalog_service: ChapterCatalogService = Depends(get_chapter_catalog_service),
+    manga_service: MangaService = Depends(get_manga_service),
+    user_age: int | None = Depends(get_user_age),
+) -> ChapterCatalogResponse:
+    """Return the global MangaDex chapter catalog after per-request age checks."""
+    manga = await _require_manga_access(str(manga_id), manga_service, user_age)
+    normalized_language: str | None = None
+    if language is not None:
+        normalized_language = language.strip().replace("_", "-").lower()
+        if not normalized_language or not _is_valid_language_code(normalized_language):
+            raise HTTPException(status_code=422, detail="Invalid language code")
+    return await catalog_service.get_catalog(
+        str(manga_id),
+        {
+            "lastChapter": manga.get("lastChapter"),
+            "lastVolume": manga.get("lastVolume"),
+            "chapterNumbersResetOnNewVolume": manga.get(
+                "chapterNumbersResetOnNewVolume"
+            ),
+        },
+        limit=limit,
+        offset=offset,
+        language=normalized_language,
+    )
+
+
+@router.get("/manga/{manga_id}/related-works", response_model=RelatedMangaWorksResponse)
+async def get_manga_related_works(
+    manga_id: UUID,
+    catalog_service: ChapterCatalogService = Depends(get_chapter_catalog_service),
+    user_age: int | None = Depends(get_user_age),
+) -> RelatedMangaWorksResponse:
+    """Return only currently authorized MangaDex related works."""
+    try:
+        return await catalog_service.get_related_works(str(manga_id), user_age)
+    except RelatedMangaSourceAccessError as error:
+        if error.status_code == 403:
+            raise HTTPException(
+                status_code=403,
+                detail="This manga is age-restricted",
+            ) from error
+        raise HTTPException(status_code=404, detail="Manga not found") from error
+
+
+def _is_valid_language_code(language: str) -> bool:
+    """Accept a base ISO-style language subtag with optional region/script tags."""
+    parts = language.split("-")
+    return (
+        2 <= len(parts[0]) <= 3
+        and parts[0].isascii()
+        and parts[0].isalpha()
+        and len(parts) <= 3
+        and all(
+            part.isascii() and part.isalnum() and 2 <= len(part) <= 8
+            for part in parts[1:]
+        )
     )
 
 

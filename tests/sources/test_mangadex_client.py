@@ -98,6 +98,25 @@ class TestMangaDexClientGetChapters(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(params.get("translatedLanguage[]"), "es")
 
 
+class TestMangaDexClientGetMangaAggregate(unittest.IsolatedAsyncioTestCase):
+    async def test_global_aggregate_includes_unavailable_without_language_filter(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.get_manga_aggregate("manga-1")
+
+        self.assertEqual(
+            recorder.requests,
+            [
+                (
+                    "/manga/manga-1/aggregate",
+                    {"includeUnavailable": 1},
+                )
+            ],
+        )
+        self.assertNotIn("translatedLanguage[]", recorder.requests[0][1])
+
+
 class TestMangaDexClientGetManga(unittest.IsolatedAsyncioTestCase):
     async def test_get_manga_requests_metadata_relationships_in_one_request(self):
         recorder = _RecordingAsyncClient()
@@ -109,6 +128,14 @@ class TestMangaDexClientGetManga(unittest.IsolatedAsyncioTestCase):
         path, params = recorder.requests[0]
         self.assertEqual(path, "/manga/manga-1")
         self.assertEqual(params["includes[]"], ["cover_art", "author", "artist"])
+
+    async def test_get_manga_relations_uses_single_native_endpoint_request(self):
+        recorder = _RecordingAsyncClient()
+        client = MangaDexClient(recorder)
+
+        await client.get_manga_relations("manga-1")
+
+        self.assertEqual(recorder.requests, [("/manga/manga-1/relation", {})])
 
     async def test_get_manga_statistics_uses_single_individual_endpoint_request(self):
         recorder = _RecordingAsyncClient()

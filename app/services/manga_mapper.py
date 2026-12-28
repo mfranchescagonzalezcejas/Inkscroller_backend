@@ -143,6 +143,26 @@ def map_mangadex_manga(
         else None
     )
 
+    # Chapter and volume labels are opaque strings, not numeric totals.
+    raw_last_chapter = attributes.get("lastChapter")
+    last_chapter = (
+        raw_last_chapter.strip()
+        if isinstance(raw_last_chapter, str) and raw_last_chapter.strip()
+        else None
+    )
+    raw_last_volume = attributes.get("lastVolume")
+    last_volume = (
+        raw_last_volume.strip()
+        if isinstance(raw_last_volume, str) and raw_last_volume.strip()
+        else None
+    )
+    raw_chapter_numbers_reset = attributes.get("chapterNumbersResetOnNewVolume")
+    chapter_numbers_reset = (
+        raw_chapter_numbers_reset
+        if isinstance(raw_chapter_numbers_reset, bool)
+        else None
+    )
+
     # Status
     status = attributes.get("status")
 
@@ -292,6 +312,9 @@ def map_mangadex_manga(
         "coverUrl": cover_url,
         "demographic": demographic,
         "latestUploadedChapter": latest_uploaded_chapter,
+        "lastChapter": last_chapter,
+        "lastVolume": last_volume,
+        "chapterNumbersResetOnNewVolume": chapter_numbers_reset,
         "status": status,
         "contentRating": content_rating,
         "originalLanguage": original_language,

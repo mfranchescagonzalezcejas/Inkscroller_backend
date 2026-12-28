@@ -15,6 +15,7 @@ class Chapter(BaseModel):
 
     id: str
     number: str | None
+    volume: str | None = None
     title: str | None
     date: datetime | None
     scanlation_group: str | None = None
