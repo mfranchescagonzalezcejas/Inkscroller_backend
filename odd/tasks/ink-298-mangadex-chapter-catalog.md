@@ -1,6 +1,6 @@
 # INK-298 — MangaDex chapter catalog
 Branch: `feat/298-mangadex-chapter-catalog` · Baseline: `0e3b3fcaa8574e640b208369bb94c353c36b33b5` · Delivery: local candidate, no commit · Runner: `pytest`
-Scope: WU3.1 metadata plus WU3.2 language-independent MangaDex chapter catalog; WU3.3 release availability and persistent progress remain deferred as specified in S5.
+Scope: WU3.1 metadata, WU3.2 language-independent MangaDex chapter catalog, and WU3.3 language-specific release availability; persistent progress remains deferred as specified in S5 and S6.
 
 ## Specs
 
@@ -27,12 +27,24 @@ Synthetic hermetic tests cover observed aggregate dict/list forms, Death Note mi
 ### S5 — WU3.3 roadmap correction (not implementation)
 “WU3.3 is release availability, not persistence. Persistent individual reading progress belongs to a separate future work unit.” WU3.2 must not add persistence, progress endpoints or alter `chapters_read`. A future user must eventually be able to mark any known logical chapter read, including chapters unavailable through InkScroller; its persistent implementation is separate from WU3.3.
 
+### S6 — WU3.3 language-specific release availability
+Authorized scope: additive optional `language` on `GET /chapters/manga/{manga_id}/catalog`; release feed transport, bounded pagination, conservative release-to-catalog association, response models, service/cache behavior, focused hermetic tests, documentation and this ODD log. Without `language`, preserve WU3.2 response semantics and make no release-feed request. With a validated explicit language, retain the exact global catalog keys/entries and add release-availability data only for that language. Do not silently substitute another language.
+
+Design recorded before implementation: each catalog entry gets optional `releaseAvailability` with `status` (`available`, `unavailable`, `unknown`), `internalReleases` and `externalReleases` lists, allowing both modalities. The optional query validates a 2–3 ASCII-letter base subtag plus up to two 2–8 character ASCII-alphanumeric subtags; trim, lowercase and underscore-to-hyphen normalization follows the existing language-matching convention; malformed codes return 422 and no language fallback occurs. Release records expose only validated release UUID, requested translated language, reading mode, and existing relevant scanlation-group UUID/name; external records additionally expose a URL only after HTTP(S), syntactically valid hostname/port and no-credentials validation. Internal availability requires a valid release UUID, exact association, positive integer pages, and no upstream `isUnavailable=true`; this describes release metadata, not current MangaDex@Home health. External availability requires a valid matching release UUID and safe external URL. Availability is `unavailable` only for an unambiguous catalog identity after complete, consistent language-feed pagination and no usable or plausibly related unmatched release; otherwise it is `unknown`. Positive validated releases remain visible even if other pages or records are uncertain. Global aggregate structural coverage and language-feed coverage are reported separately.
+
+Association algorithm: validate/canonicalize UUIDs and first match each release UUID against aggregate `id`/`others` membership. A UUID that appears in more than one contradictory aggregate identity is not attached. When exact membership is absent, allow only a unique exact `(volume, chapter)` match to an already resolved catalog identity; never chapter-only matching, never attach to ambiguous/unresolved identities, and never fan one release out across identities. Deduplicate identical release UUIDs; conflicting duplicate payloads/metadata make impacted association uncertain. Unmatched releases are counted in availability coverage and never create catalog entries or rewrite `catalogKey`. Differences between the aggregate and release snapshots therefore remain visible as unmatched/unknown rather than guessed identities.
+
+Request and cache plan: re-use `MangaDexClient.get_chapters` and its existing rate limiter/retry transport with `translatedLanguage[]=<requested language>`, limit 100 and offset pagination. Cap at 20 pages (2,000 release records); require valid page `data`/`total`, stable total, expected progress, no repeated page, and terminal offset coverage before confirming absence. A cap, inconsistent total, malformed page, repeated page or provider failure marks language coverage partial/unknown, preserves positives, and is never admitted as a complete cache result. Cold without language: existing access lookups plus at most one global aggregate call, zero release calls. Cold with language: existing access lookups, at most one global aggregate call, and 1–20 release-feed calls; existing MangaDex retry policy may attempt each logical operation up to four times. Warm with language: existing access checks still run first; global catalog and complete language snapshot are cache hits, zero catalog/release upstream calls. Cache the global raw aggregate under its existing manga-only key; cache complete release snapshots by manga UUID and normalized requested language only, under existing 300-second TTL/LRU policy, with a 2 MiB per-entry compact-JSON admission bound. No user identity/progress enters these keys. Access checks remain before catalog cache reads and release exposure.
+
+Checks: all 22 user-requested WU3.3 cases, including no-language WU3.2 parity/no extra feed request, exact and conservative associations, dual modes, URL validation, confirmed absence versus partial/failed evidence, pagination/request bounds, cache isolation, age/demographic warm-cache access, OpenAPI and legacy routes. Add a RED assertion before source implementation; use only synthetic fixtures and the already-recorded audit evidence. No external requests, dependency installs, migration, persistent progress, or WU3.4.
+
 ## Tasks
 - T1 (S1) — inline — completed — WU3.1 committed at `5882f9ecf82e56b05e33fd53da10c6fef56a352c`, tree `70f3044a2d548f6fb9b38ef6f3021bff2a91335b`; final validation and RDD assessment recorded in L7; Risk: none; commit: `5882f9ecf82e56b05e33fd53da10c6fef56a352c`.
 - T2 (S2) — inline — completed — initial WU3.1 design proposal retained as historical context; WU3.3 allocation corrected by S5/L8; commit: none.
 - T3 (S5) — inline — completed — roadmap clarification recorded; persistent progress deferred; commit: none.
 - T4 (S4) — inline — completed — one global aggregate request, defensive normalization/reconciliation, shared-cache service and gated paginated endpoint; 56 focused tests pass; Risk: item 2 (new route preserves existing age/content access controls); commit: none.
-- T5 (S3-S4) — inline — in progress — full gates and independent security verification pass; final native RDD assessment remains; if RDD requests explicit candidate selection, stop and report exact changed paths for staging; commit: none.
+- T5 (S3-S4) — inline — completed — WU3.2 verified checkpoint `648ff42eea757e3e6733261760654c0466e60444` / tree `a6807f3aaf27f1f5c947f0e9104ad19d3cf9a430`; 441 tests, 87.07% coverage, residual gates PASS, RDD medium/under_budget/review_due=false; commit: `648ff42eea757e3e6733261760654c0466e60444`.
+- T6 (S6) — inline — completed — language-specific release availability shipped as additive enrichment; focused RED/GREEN and all required repository gates passed; Risk: none (optional query/response fields preserve existing consumers; pagination is sequential and covered by deterministic tests); commit: none.
 
 ## Log
 ### L1 — User request (verbatim)
@@ -331,3 +343,375 @@ The user supplied the HEAD, staged-tree, and evidence baselines and requested fo
 Corrections: `_numeric_sort_key` now compares only finite Decimals and orders NaN/sNaN/infinities as opaque special labels, retaining original labels and generated keys. Reconciliation refuses any bucket already marked ambiguous; cross-bucket UUID reuse is detected by `(volume, chapter)`, including same chapter labels in different volumes, while the exact unique/complete/non-contradictory missing-volume match remains permitted when reset is not true. Pagination no longer mutates aggregate structural coverage; offset pages retain aggregate coverage, editorial completeness stays `unknown`, and total provisional entry count remains global even beyond the last offset. Catalog raw-payload cache admission is limited to 2 MiB of compact UTF-8 JSON, only for structurally complete/empty aggregates; oversize payloads are served without truncation and are not cached. This is an admission bound, not an upstream processing bound: the MangaDex client calls `response.json()` without a response-byte cap, so received payload parsing/normalization and the temporary encoded-size measurement remain unbounded by this change. The shared `SimpleCache` framework is unchanged. Existing warm/cold request-budget tests continue to apply.
 
 Final required gates after Ruff formatting: `venv/bin/ruff check app/ main.py tests/` PASS; `venv/bin/ruff format --check app/ main.py tests/` PASS (73 files); `venv/bin/mypy app/ main.py` PASS (38 source files); `venv/bin/python -m pytest --cov=app --cov-report=term-missing tests/` PASS (441 passed, 4 existing warnings, 87.07% coverage; threshold 75%); `git diff --check` and `git diff --cached --check` PASS. Warnings are the existing unknown pytest `asyncio_mode` option and Pydantic `__fields_set__` deprecation. RDD mode status was on (global); fresh assessment of the corrected candidate returned medium / `under_budget` / `review_due=false` (9 candidate paths, 1900 changed lines), so no review consent or lifecycle was due. The initial corrected evidence `SHA256SUMS` inventory passed; no network, dependency, infrastructure, route, or persisted-data change was made. ODD was followed; no review lifecycle or consent was invoked.
+
+### L13 — WU3.2 checkpoint and WU3.3 design (pre-implementation)
+The requested starting HEAD and clean worktree were verified. `HEAD^{tree}` equals `a6807f3aaf27f1f5c947f0e9104ad19d3cf9a430`; checkpoint evidence records 441 passing tests, 87.07% coverage, residual gates PASS, and RDD medium/under_budget/review_due=false. The supplied checkpoint and previous upstream-audit `SHA256SUMS` inventories verified. No external request was made. Existing saved evidence shows MangaDex `GET /chapter` records include UUID, volume/chapter labels, `pages`, `externalUrl`, `translatedLanguage`, and scanlation-group relationships; observed examples include internal releases with positive pages and external-only releases with zero pages. Existing client requests page with limit 100, while client transport applies the shared rate limiter and retry policy.
+
+WU3.3 design is specified in S6 above before source implementation. The API remains global and paginated; language only enriches each observed catalog identity. Release UUID membership is primary; unique exact volume+chapter is the only fallback. Ambiguous identities, conflicts, incomplete feed coverage and unmatched records cannot be promoted or silently attached. Internal and external option arrays coexist, and `unavailable` requires a complete feed plus an unambiguous identity with no usable or plausibly related unmatched release. A release-feed cap of 20 pages × 100 is explicit; incomplete/error evidence preserves positives and otherwise yields unknown. Without language, no release-feed request/cache access occurs. Existing authorization precedes both caches; complete language snapshots use manga+language keys, 300-second shared TTL/LRU and a 2 MiB admission bound.
+
+### L14 — WU3.3 implementation and verification
+#### User request (verbatim)
+Implement INK-298 WU3.3:
+Language-specific chapter release availability.
+
+Use native ODD with Gentle AI 5.4.0, not SDD.
+Follow AGENTS.md and the existing ODD task.
+
+BASELINE
+
+Repository:
+Inkscroller_backend
+
+Branch:
+feat/298-mangadex-chapter-catalog
+
+HEAD:
+648ff42eea757e3e6733261760654c0466e60444
+
+Expected tree:
+a6807f3aaf27f1f5c947f0e9104ad19d3cf9a430
+
+Previous checkpoint:
+5882f9ecf82e56b05e33fd53da10c6fef56a352c
+
+Worktree must be clean.
+
+Baseline quality:
+441 tests passed.
+87.07% global coverage.
+95% ChapterCatalogService coverage.
+All four residual gates passed.
+RDD medium, under_budget, review_due=false.
+
+Verify checkpoint evidence:
+/tmp/ink-298-wu32-candidate.fon6zZ2N/corrected.rSbf2NhA/final.4jyJ7owt/checkpoint.ne2wTyhl
+
+Read existing ODD:
+odd/tasks/ink-298-mangadex-chapter-catalog.md
+
+Read previous upstream audit evidence:
+/tmp/ink-298-wu3-audit.BciZXg3Q/final-audit.DOCKo4Gu
+
+Verify available SHA256SUMS.
+Do not repeat external upstream requests.
+
+PRODUCT REQUIREMENT
+
+The global catalog must contain all observed
+chapter identities independently of the user's
+selected translation language.
+
+Example:
+100 known chapters, 20 readable in Spanish.
+All 100 remain visible.
+Only the 20 confirmed readable chapters expose
+Spanish reading options.
+
+Future read tracking must remain independent
+of translation and release availability.
+
+WU3.3 must not implement persistent tracking.
+
+STEP 1 — READ-ONLY DESIGN
+
+Inspect:
+- app/models/chapter_catalog.py
+- app/services/chapter_catalog_service.py
+- app/models/chapter.py
+- app/services/chapter_mapper.py
+- app/services/chapter_service.py
+- app/sources/mangadex_client.py
+- app/api/chapters.py
+- app/core/dependencies.py
+- relevant tests and ODD records.
+
+Inspect the existing MangaDex chapter feed,
+pagination, filters, language validation,
+externalUrl handling and caching.
+
+Reuse existing transport and validation logic
+where appropriate.
+
+Document the proposed additive contract,
+association algorithm and request budget
+before implementation.
+
+STEP 2 — ADDITIVE API CONTRACT
+
+Preferred design:
+GET /chapters/manga/{manga_id}/catalog?language=es
+
+Without language:
+Preserve the exact WU3.2 semantics.
+Do not fetch additional release data.
+
+With explicit language:
+Return the same global catalog identities
+enriched with availability for that language.
+
+Validate language using existing conventions.
+Do not silently substitute another language.
+
+Use additive response fields.
+
+Represent:
+- internal reading availability;
+- external reading availability;
+- unavailable;
+- unknown.
+
+Internal and external availability can coexist.
+Do not collapse them into a mutually exclusive
+enum that loses reading options.
+
+Distinguish confirmed absence from uncertainty.
+
+Expose only necessary release information:
+- validated release UUID;
+- translated language;
+- internal/external reading mode;
+- relevant existing scanlation metadata;
+- validated external URL where applicable.
+
+Do not expose raw upstream payloads.
+
+Document that internal availability is based
+on release metadata, not a guarantee that the
+image server is currently reachable.
+
+STEP 3 — RELEASE ASSOCIATION
+
+Preserve WU3.2 catalogKey values.
+
+Prefer exact validated UUID membership
+when associating releases to catalog entries.
+
+Use volume/chapter evidence conservatively.
+Do not match solely by chapter number.
+
+Handle:
+- repeated chapter labels across volumes;
+- numbering resets;
+- missing volumes;
+- decimal and special labels;
+- unnumbered chapters;
+- duplicate releases;
+- conflicting release UUIDs;
+- ambiguous catalog entries;
+- release/catalog snapshot differences.
+
+Do not associate a release to multiple
+contradictory catalog identities.
+
+Unmatched releases must be accounted for
+without silently attaching them to another
+chapter or rewriting existing catalog keys.
+
+Do not invent chapter labels or entries.
+
+STEP 4 — AVAILABILITY SEMANTICS
+
+Internal:
+Valid matching release with positive page count
+and appropriate internal-reading metadata.
+
+External:
+Valid matching release with a usable HTTP(S)
+external URL, consistent with existing policy.
+
+Unavailable:
+Only when sufficient complete language-specific
+release evidence supports absence of a usable
+release for an unambiguous catalog entry.
+
+Unknown:
+Incomplete feed, provider failure, malformed
+evidence, ambiguous identity or unresolved
+association.
+
+Never infer unavailable from an upstream
+timeout, rate limit or partial pagination.
+
+Preserve confirmed positive availability
+when other parts of the feed are incomplete.
+
+Aggregate isUnavailable and releaseCount
+alone are not proof of actual readability.
+
+STEP 5 — PAGINATION AND REQUEST BUDGET
+
+Do not perform one upstream request per chapter.
+
+Reuse paginated MangaDex chapter feed requests
+for the selected language.
+
+Implement explicit bounded feed pagination.
+
+Inspect existing upstream limits and shared
+rate limiter before choosing bounds.
+
+Detect incomplete pagination, inconsistent
+totals, repeated pages, duplicates and
+upstream failures.
+
+If a bound is reached:
+- preserve confirmed positive evidence;
+- report incomplete availability coverage;
+- do not convert missing evidence into
+  confirmed unavailable.
+
+Do not truncate the global catalog silently.
+
+Separate global catalog coverage from
+language-specific availability coverage.
+
+Preserve WU3.2 offset pagination semantics.
+
+Document cold and warm request budgets,
+including access checks and retry behavior.
+
+STEP 6 — CACHE AND SECURITY
+
+Preserve existing global catalog cache.
+
+Language-specific release cache keys must
+include manga UUID and requested language.
+
+Do not include user identity or private
+reading progress in public metadata caches.
+
+Do not cache incomplete or failed feed results
+as authoritative complete availability.
+
+Use conservative cache admission limits.
+Preserve existing TTL/LRU behavior.
+
+Enforce manga access policy before cache
+access and before exposing any release data.
+
+Preserve age and demographic restrictions,
+including cross-age warm-cache isolation.
+
+Do not weaken existing chapter/pages routes,
+Firebase authorization or access semantics.
+
+No Jikan reactivation.
+
+STEP 7 — TEST FIRST
+
+Add hermetic RED/GREEN tests covering:
+
+1. Same catalog keys for different languages.
+2. Global catalog unchanged without language.
+3. No extra feed request without language.
+4. Internal-only availability.
+5. External-only availability.
+6. Both reading modes simultaneously.
+7. Confirmed unavailable.
+8. Unknown on incomplete feed.
+9. Unknown on provider timeout/429/5xx.
+10. Duplicate release deduplication.
+11. UUID association and contradictions.
+12. Repeated chapter numbers across volumes.
+13. Missing-volume and ambiguous entries.
+14. Decimal, special and unnumbered labels.
+15. Invalid external URLs.
+16. Feed pagination and request bounds.
+17. Unmatched releases.
+18. Positive evidence on partial feeds.
+19. Language-specific cache isolation.
+20. Warm/cold request budgets.
+21. Age/demographic access on warm cache.
+22. OpenAPI additive contract.
+23. Legacy route compatibility.
+
+Use synthetic fixtures and existing recorded
+upstream evidence only.
+
+Preserve all WU3.2 regression tests,
+including non-finite numeric labels,
+contradictory reconciliation, pagination
+coverage and reset-volume UUID reuse.
+
+STEP 8 — QUALITY AND ODD
+
+Run:
+venv/bin/ruff check app/ main.py tests/
+venv/bin/ruff format --check app/ main.py tests/
+venv/bin/mypy app/ main.py
+venv/bin/python -m pytest --cov=app --cov-report=term-missing tests/
+git diff --check
+
+Coverage >=75%.
+
+Append ODD entries L13 and later.
+Preserve historical L1-L12 evidence.
+
+Document:
+- WU3.2 verified checkpoint;
+- WU3.3 design and implementation;
+- contract decisions;
+- RED/GREEN evidence;
+- request and cache budgets;
+- remaining limitations;
+- final quality results.
+
+Run native RDD assessment.
+Respect effective consent boundaries.
+Do not invoke review START without consent.
+
+RESTRICTIONS
+
+Keep implementation focused.
+Prefer reusing existing services and transport.
+Avoid unrelated refactors.
+
+No WU3.4.
+No database migrations.
+No persistent chapter tracking.
+No Flutter or Kotlin changes.
+No new metadata providers.
+No external HTTP requests.
+No dependency installation.
+No CI/CD or infrastructure changes.
+No staging, commit, push, merge or deployment.
+No reset, restore, checkout or stash.
+
+RETURN
+
+- Final additive API contract with example.
+- Release association rules.
+- Availability and coverage semantics.
+- Cold/warm upstream request budgets.
+- Cache policy.
+- RED/GREEN evidence.
+- Full quality results.
+- Diff statistics and changed paths.
+- ODD/RDD status.
+- Remaining limitations.
+- Final Git status.
+
+#### Implementation and findings
+`GET /chapters/manga/{manga_id}/catalog?language=es&limit=200&offset=0` returns the WU3.2 global page plus per-entry `releaseAvailability`. Example entry:
+`{"catalogKey":"mdx-cat-v1:…","volume":"1","chapter":"2","identityConfidence":"aggregate_bucket","releaseAvailability":{"status":"available","internalReleases":[{"releaseId":"<uuid>","language":"es","mode":"internal","scanlationGroupId":"<uuid>","scanlationGroupName":"Example scans","externalUrl":null}],"externalReleases":[{"releaseId":"<uuid>","language":"es","mode":"external","scanlationGroupId":null,"scanlationGroupName":null,"externalUrl":"https://publisher.example/chapter/2"}]}}`. The response also has `availabilityCoverage` with language, `complete|partial|unknown`, observed/matched/unmatched/malformed counts. Without language, the feed is not called, and `catalogKey`/global catalog data are unchanged; optional availability fields serialize as null. Explicit language is trimmed, lowercased, `_` normalized to `-`, and syntax-validated; malformed input returns HTTP 422, with no fallback.
+
+Association uses validated UUID membership first. UUID reuse across contradictory buckets is blocked. If release membership is absent from aggregate evidence, fallback requires a unique exact volume+chapter pair on a resolved catalog entry; chapter-only and ambiguous/unresolved matching are forbidden. Exact UUID plus contradictory labels is unknown. Identical duplicate release IDs deduplicate; conflicting duplicate payloads mark coverage partial and the affected chapter unknown. Unmatched releases are counted; a missing-volume release with a same-number catalog chapter marks plausible candidates unknown rather than unavailable. No release creates a catalog entry or changes keys. Internal and external arrays coexist; internal requires a valid matching release, `pages > 0`, and not `isUnavailable=true`; external requires a valid matching release and safe HTTP(S) URL. Unsafe URLs are never returned or fetched. `unavailable` requires complete, consistent feed evidence, resolved identity and no plausible match. Incomplete/failed feeds retain positives and make other entries unknown. Aggregate coverage and language-feed coverage remain separate. Internal metadata does not guarantee image-host health.
+
+The local feed pagination uses the existing client, shared rate limiter/retry and 100-record limit; the sequential cap is 20 pages (2,000 records). It checks stable totals, page shape/progress, repeated page IDs and duplicates; bounds or inconsistent evidence mark coverage partial. Cold without language: existing access lookups plus at most one global aggregate request, zero release requests. Cold with language: up to two access lookups, one aggregate request and 1–20 release requests (23 logical upstream operations maximum). Each MangaDex logical request may retry up to four attempts, so theoretical maximum is 92 HTTP attempts. Warm language cache: access checks still run first; zero aggregate/release requests when both metadata caches hit. Shared TTL is 300 seconds, existing LRU cap is 1,000 entries; global aggregate cache remains manga-only. Complete language cache key is `chapter-catalog:v1:language:{manga_uuid}:{language}`, with a 2 MiB compact-JSON per-entry bound. Incomplete/error data is not cached; no user/progress data is included.
+
+TDD RED: before implementation, `venv/bin/python -m pytest -q tests/api/chapters/test_chapters_catalog.py` failed on the explicit-language route contract (`language` was not forwarded: observed `None` instead of `"es"`; the pre-change route also did not declare the query parameter in OpenAPI). The initial run also caught the fixture's old call-tuple shape, which was updated with the fake's additive signature. GREEN: final focused catalog/API command passed (45 passed, one existing warning). Full gates: Ruff check PASS; format check PASS (73 files); mypy PASS (38 source files); full coverage suite PASS (460 passed, 4 existing warnings, 87.34% coverage); `git diff --check` PASS. Warnings are the existing unknown pytest `asyncio_mode` option and Pydantic `__fields_set__` deprecation. ChapterCatalogService coverage is 93%.
+
+Changed paths: `app/api/chapters.py`, `app/models/chapter_catalog.py`, `app/services/chapter_catalog_service.py`, `tests/api/chapters/test_chapters_catalog.py`, `tests/services/test_chapter_catalog_service.py`, and this ODD document. Diff: 6 paths, 1,350 insertions, 11 deletions. No source changes reached legacy chapter/pages routes, persistent tracking, Jikan, database, mobile projects, dependencies, or infrastructure. No external requests or installs. No staging, commit, push, merge, or deployment. Native RDD assessment returned medium / `under_budget` / `review_due=false`; no consent or review START was due or invoked. Mode remains globally on. Remaining limitations: availability is an evidence snapshot bounded at 2,000 language releases; language validation enforces syntax rather than an authoritative MangaDex-supported-code registry; unsupported provider pagination shapes return unknown/partial; it is not image-server health; WU3.2 keys remain provisional rather than durable progress identifiers.
+
+### L15 — Residual WU3.3 defect correction
+The supplied baseline was verified before edits: branch `feat/298-mangadex-chapter-catalog`, HEAD `648ff42eea757e3e6733261760654c0466e60444`, staged tree `08d277d8973c2545a8e5b2a6f1c5016ca019f0a4`, and staged patch SHA256 `f4c9b5f00f14648e6cc1e892520f35560eb9d84b34c0c7090c4e6fbc3cc52355`; all 22 entries in the supplied evidence `SHA256SUMS` verified. The baseline staged tree remains untouched; all correction files are unstaged.
+
+RED: the focused pre-fix run reported 14 failures (5 passed; 6 URL/ownership subtests passed): duplicate UUIDs and overlapping pages were treated as complete, an oversized page was accepted, contradictory page metadata was trusted, a conflicting duplicate feed remained cached across a corrected request, malformed labels enabled volume/chapter fallback, and malformed URL/type/owner evidence was accepted. Two controlled-timeout tests separately failed because the feed phase had no internal deadline; neither used an 8-second sleep. No RED is claimed for the cache-wrapper sizing edge. GREEN: the corrected service/API focus passed 60 tests (16 subtests); the full suite passed 475 tests at 87.54% coverage.
+
+Pagination now checks optional `result`/`offset`/`limit` metadata, stable totals, forward progress, page size and UUID overlap. It caps accepted records per page at the requested 100 while counting raw observed records separately from distinct valid UUIDs (`observedReleaseCount` versus `uniqueReleaseCount`). Duplicate or conflicting IDs and incomplete metadata keep coverage partial, preserve valid positives, and prevent cache admission. Corrected feeds are fetched on the next request; valid language snapshots still reuse their manga+language cache. Admission measures the exact stored status/releases wrapper against 2 MiB. Cached releases are re-associated with the current aggregate on every request without invalidating the feed when aggregate evidence changes.
+
+The catalog-only monotonic feed deadline is 8 seconds, capped by configured application request timeout (currently 30 seconds); MangaDex HTTP client timeout is 10 seconds. The outer deadline includes rate-limiter waits, requests, existing retries/backoff and sequential pages; client retry policy and shared limiter are unchanged. A timeout preserves validated positives, marks coverage partial after observations or unknown before the first page, and is not cached; caller cancellation propagates. The 20-page cap remains. Cold with language: at most 2 access lookups + 1 aggregate + 20 feed page operations, with the feed phase capped at 8 seconds; without language: no feed. Warm with language: access checks remain, with zero aggregate/feed requests when both caches hit. This phase bound does not guarantee total endpoint latency.
+
+External URL validation now rejects explicit empty ports, whitespace, backslashes, ASCII controls/DEL, malformed hosts/ports, credentials and unsupported schemes while preserving valid HTTP(S), IDN, IPv4/IPv6 and percent-encoded paths; it performs no network operation. Release normalization rejects contradictory resource type/manga ownership metadata when supplied. Malformed chapter/volume evidence cannot authorize pair fallback. Association now indexes resolved entries by catalog key, chapter, volume/chapter pair and UUID membership; existing fixtures plus a 300-entry synthetic catalog preserve expected association output, with no flaky timing threshold. No identity algorithm or legacy route changed.
+
+Quality: Ruff check/format and mypy passed; full pytest passed (475, 4 existing warnings, 87.54% coverage; 75% required); the final focused service/API rerun passed (60, 1 existing warning, 16 subtests). Final diff checks and fresh native RDD assessment are run after this log append. Remaining limitation: the feed deadline bounds only optional release collection, not access checks, aggregate lookup or total endpoint latency.

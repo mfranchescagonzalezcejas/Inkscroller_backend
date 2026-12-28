@@ -2,7 +2,26 @@
 
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+
+class ChapterReleaseOption(BaseModel):
+    """Validated MangaDex release metadata needed to offer a reading option."""
+
+    releaseId: str
+    language: str
+    mode: Literal["internal", "external"]
+    scanlationGroupId: str | None = None
+    scanlationGroupName: str | None = None
+    externalUrl: str | None = None
+
+
+class ChapterReleaseAvailability(BaseModel):
+    """Language-specific release evidence; internal and external can coexist."""
+
+    status: Literal["available", "unavailable", "unknown"]
+    internalReleases: list[ChapterReleaseOption] = Field(default_factory=list)
+    externalReleases: list[ChapterReleaseOption] = Field(default_factory=list)
 
 
 class CatalogChapter(BaseModel):
@@ -17,6 +36,23 @@ class CatalogChapter(BaseModel):
         "aggregate_bucket", "release_membership", "ambiguous", "unresolved"
     ]
     aggregateRecordCount: int = 1
+    releaseAvailability: ChapterReleaseAvailability | None = None
+
+
+class ChapterLanguageCoverage(BaseModel):
+    """Feed record counts include duplicates; unique counts are valid distinct UUIDs."""
+
+    language: str
+    status: Literal["complete", "partial", "unknown"]
+    observedReleaseCount: int = Field(
+        default=0, description="Feed records observed, including duplicate UUIDs."
+    )
+    uniqueReleaseCount: int = Field(
+        default=0, description="Distinct valid release UUIDs among observed records."
+    )
+    matchedReleaseCount: int = 0
+    unmatchedReleaseCount: int = 0
+    malformedReleaseCount: int = 0
 
 
 class ChapterCatalogEditorialMetadata(BaseModel):
@@ -69,3 +105,4 @@ class ChapterCatalogResponse(BaseModel):
     sourceProvenance: ChapterCatalogSourceProvenance
     coverage: ChapterCatalogCoverage
     identity: ChapterCatalogIdentity
+    availabilityCoverage: ChapterLanguageCoverage | None = None

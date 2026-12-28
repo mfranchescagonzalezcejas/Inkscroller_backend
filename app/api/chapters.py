@@ -142,12 +142,18 @@ async def get_manga_chapter_catalog(
     manga_id: UUID,
     limit: int = Query(200, ge=1, le=500),
     offset: int = Query(0, ge=0),
+    language: str | None = Query(None),
     catalog_service: ChapterCatalogService = Depends(get_chapter_catalog_service),
     manga_service: MangaService = Depends(get_manga_service),
     user_age: int | None = Depends(get_user_age),
 ) -> ChapterCatalogResponse:
     """Return the global MangaDex chapter catalog after per-request age checks."""
     manga = await _require_manga_access(str(manga_id), manga_service, user_age)
+    normalized_language: str | None = None
+    if language is not None:
+        normalized_language = language.strip().replace("_", "-").lower()
+        if not normalized_language or not _is_valid_language_code(normalized_language):
+            raise HTTPException(status_code=422, detail="Invalid language code")
     return await catalog_service.get_catalog(
         str(manga_id),
         {
@@ -159,6 +165,22 @@ async def get_manga_chapter_catalog(
         },
         limit=limit,
         offset=offset,
+        language=normalized_language,
+    )
+
+
+def _is_valid_language_code(language: str) -> bool:
+    """Accept a base ISO-style language subtag with optional region/script tags."""
+    parts = language.split("-")
+    return (
+        2 <= len(parts[0]) <= 3
+        and parts[0].isascii()
+        and parts[0].isalpha()
+        and len(parts) <= 3
+        and all(
+            part.isascii() and part.isalnum() and 2 <= len(part) <= 8
+            for part in parts[1:]
+        )
     )
 
 

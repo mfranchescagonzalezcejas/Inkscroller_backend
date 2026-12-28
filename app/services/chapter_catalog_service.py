@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import ipaddress
 import json
+from urllib.parse import urlsplit
 from collections import defaultdict
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
@@ -11,13 +14,17 @@ from typing import Any, Literal
 from uuid import UUID
 
 from app.core.cache import SimpleCache
+from app.core.config import settings
 from app.models.chapter_catalog import (
     CatalogChapter,
+    ChapterLanguageCoverage,
     ChapterCatalogCoverage,
     ChapterCatalogEditorialMetadata,
     ChapterCatalogIdentity,
     ChapterCatalogResponse,
     ChapterCatalogSourceProvenance,
+    ChapterReleaseAvailability,
+    ChapterReleaseOption,
 )
 from app.sources.mangadex_client import MangaDexClient
 
@@ -26,6 +33,10 @@ _MAX_PAGE_SIZE = 500
 _CATALOG_VERSION = "mdx-cat-v1"
 _UNRESOLVED_VERSION = "mdx-unresolved-v1"
 _MAX_CACHE_ENTRY_BYTES = 2 * 1024 * 1024
+_RELEASE_CACHE_PREFIX = "chapter-catalog:v1:language:"
+_RELEASE_PAGE_SIZE = 100
+_MAX_RELEASE_PAGES = 20
+_RELEASE_FEED_TIMEOUT_SECONDS = 8.0
 
 
 @dataclass(slots=True)
@@ -553,6 +564,7 @@ class ChapterCatalogService:
         editorial_metadata: dict[str, Any],
         limit: int = 200,
         offset: int = 0,
+        language: str | None = None,
     ) -> ChapterCatalogResponse:
         """Return a bounded page after the caller has enforced manga access."""
         if not 1 <= limit <= _MAX_PAGE_SIZE:
@@ -573,7 +585,33 @@ class ChapterCatalogService:
                 if len(encoded) <= _MAX_CACHE_ENTRY_BYTES:
                     self._cache.set(cache_key, payload)
 
-        page = list(snapshot.entries[offset : offset + limit])
+        release_coverage: ChapterLanguageCoverage | None = None
+        if language is not None:
+            (
+                raw_releases,
+                feed_status,
+                malformed_count,
+                observed_release_count,
+            ) = await self._get_language_releases(manga_id, language)
+            availability, release_coverage = _associate_releases(
+                snapshot.entries,
+                payload,
+                raw_releases,
+                language,
+                feed_status,
+                malformed_count,
+                observed_release_count,
+            )
+            entries = tuple(
+                item.model_copy(
+                    update={"releaseAvailability": availability[item.catalogKey]}
+                )
+                for item in snapshot.entries
+            )
+        else:
+            entries = snapshot.entries
+
+        page = list(entries[offset : offset + limit])
         next_offset = offset + len(page)
         has_more = next_offset < len(snapshot.entries)
         return ChapterCatalogResponse(
@@ -590,4 +628,441 @@ class ChapterCatalogService:
             ),
             coverage=snapshot.coverage.model_copy(),
             identity=snapshot.identity.model_copy(),
+            availabilityCoverage=release_coverage,
         )
+
+    async def _get_language_releases(
+        self, manga_id: str, language: str
+    ) -> tuple[
+        list[dict[str, Any]],
+        Literal["complete", "partial", "unknown"],
+        int,
+        int,
+    ]:
+        cache_key = f"{_RELEASE_CACHE_PREFIX}{manga_id}:{language}"
+        cached = self._cache.get(cache_key)
+        if isinstance(cached, dict) and cached.get("status") == "complete":
+            cached_releases = cached.get("releases")
+            if isinstance(cached_releases, list) and all(
+                isinstance(item, dict) for item in cached_releases
+            ):
+                return cached_releases, "complete", 0, len(cached_releases)
+
+        release_items: list[dict[str, Any]] = []
+        page_fingerprints: set[str] = set()
+        seen_release_ids: set[str] = set()
+        expected_total: int | None = None
+        malformed = 0
+        observed_records = 0
+        status: Literal["complete", "partial", "unknown"] = "complete"
+        offset = 0
+        loop = asyncio.get_running_loop()
+        timeout_seconds = min(
+            _RELEASE_FEED_TIMEOUT_SECONDS,
+            max(float(settings.request_timeout_seconds), 0.0),
+        )
+        deadline = loop.time() + timeout_seconds
+        try:
+            for _ in range(_MAX_RELEASE_PAGES):
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    status = "partial" if observed_records else "unknown"
+                    break
+                payload = await asyncio.wait_for(
+                    self._client.get_chapters(
+                        manga_id=manga_id,
+                        language=language,
+                        limit=_RELEASE_PAGE_SIZE,
+                        offset=offset,
+                    ),
+                    timeout=remaining,
+                )
+                page = payload.get("data") if isinstance(payload, dict) else None
+                total = payload.get("total") if isinstance(payload, dict) else None
+                if (
+                    not isinstance(page, list)
+                    or not isinstance(total, int)
+                    or isinstance(total, bool)
+                    or total < 0
+                ):
+                    status = "partial"
+                    malformed += 1
+                    break
+                observed_records += len(page)
+                if expected_total is None:
+                    expected_total = total
+                elif total != expected_total:
+                    status = "partial"
+                if "result" in payload and payload.get("result") != "ok":
+                    status = "partial"
+                if "offset" in payload:
+                    page_offset = payload.get("offset")
+                    if (
+                        not isinstance(page_offset, int)
+                        or isinstance(page_offset, bool)
+                        or page_offset != offset
+                    ):
+                        status = "partial"
+                if "limit" in payload:
+                    page_limit = payload.get("limit")
+                    if (
+                        not isinstance(page_limit, int)
+                        or isinstance(page_limit, bool)
+                        or page_limit != _RELEASE_PAGE_SIZE
+                    ):
+                        status = "partial"
+                oversized_page = len(page) > _RELEASE_PAGE_SIZE
+                if oversized_page:
+                    status = "partial"
+                fingerprint = _canonical_json(
+                    [
+                        item.get("id") if isinstance(item, dict) else None
+                        for item in page
+                    ]
+                )
+                repeated_page = fingerprint in page_fingerprints
+                if repeated_page:
+                    status = "partial"
+                page_fingerprints.add(fingerprint)
+                for item in page[:_RELEASE_PAGE_SIZE]:
+                    normalized = _normalize_release(item, language, manga_id)
+                    if normalized is None:
+                        malformed += 1
+                        status = "partial"
+                    else:
+                        if normalized.get("malformed"):
+                            malformed += 1
+                            status = "partial"
+                        if normalized["id"] in seen_release_ids:
+                            status = "partial"
+                        seen_release_ids.add(normalized["id"])
+                        release_items.append(normalized)
+                if oversized_page or repeated_page:
+                    break
+                next_offset = offset + len(page)
+                if next_offset >= expected_total:
+                    break
+                if len(page) != _RELEASE_PAGE_SIZE or next_offset <= offset:
+                    status = "partial"
+                    break
+                offset = next_offset
+            else:
+                if (
+                    expected_total is not None
+                    and offset + _RELEASE_PAGE_SIZE < expected_total
+                ):
+                    status = "partial"
+        except TimeoutError:
+            status = "partial" if observed_records else "unknown"
+        except Exception:
+            return release_items, "unknown", malformed, observed_records
+
+        if expected_total is None:
+            status = "unknown"
+        elif observed_records < expected_total:
+            status = "partial"
+        elif observed_records > expected_total:
+            status = "partial"
+        if status == "complete":
+            cache_entry = {"status": "complete", "releases": release_items}
+            encoded = _canonical_json(cache_entry).encode("utf-8")
+            if len(encoded) <= _MAX_CACHE_ENTRY_BYTES:
+                self._cache.set(cache_key, cache_entry)
+        return release_items, status, malformed, observed_records
+
+
+def _safe_external_url(value: object) -> str | None:
+    if not isinstance(value, str) or not value:
+        return None
+    if value != value.strip() or any(
+        char == "\\" or char.isspace() or ord(char) < 32 or ord(char) == 127
+        for char in value
+    ):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (
+            parsed.scheme.lower() not in {"http", "https"}
+            or not parsed.hostname
+            or parsed.username is not None
+            or parsed.password is not None
+        ):
+            return None
+        if parsed.netloc.endswith(":"):
+            return None
+        hostname = parsed.hostname
+        if ":" in hostname:
+            ipaddress.ip_address(hostname)
+        else:
+            labels = hostname.rstrip(".").split(".")
+            if all(label.isdecimal() for label in labels):
+                ipaddress.ip_address(hostname)
+            ascii_host = hostname.rstrip(".").encode("idna").decode("ascii")
+            labels = ascii_host.split(".")
+            if (
+                not ascii_host
+                or len(ascii_host) > 253
+                or any(
+                    not label
+                    or len(label) > 63
+                    or label.startswith("-")
+                    or label.endswith("-")
+                    or not all(char.isalnum() or char == "-" for char in label)
+                    for label in labels
+                )
+            ):
+                return None
+        _ = parsed.port
+    except (ValueError, UnicodeError):
+        return None
+    return value
+
+
+def _normalize_release(
+    item: object, language: str, manga_id: str
+) -> dict[str, Any] | None:
+    if not isinstance(item, dict):
+        return None
+    if "type" in item and item.get("type") != "chapter":
+        return None
+    try:
+        release_id = str(UUID(item.get("id")))
+    except (ValueError, TypeError, AttributeError):
+        return None
+    attributes = item.get("attributes")
+    if not isinstance(attributes, dict):
+        return None
+    translated = attributes.get("translatedLanguage")
+    if not isinstance(translated, str) or translated.lower() != language:
+        return None
+    raw_pages = attributes.get("pages")
+    if not isinstance(raw_pages, int) or isinstance(raw_pages, bool) or raw_pages < 0:
+        return None
+    unavailable = attributes.get("isUnavailable")
+    volume, volume_malformed = _volume_label(attributes.get("volume"))
+    chapter, chapter_malformed = _label(attributes.get("chapter"))
+    malformed = (
+        volume_malformed
+        or chapter_malformed
+        or (unavailable is not None and not isinstance(unavailable, bool))
+    )
+    external_url = _safe_external_url(attributes.get("externalUrl"))
+    if attributes.get("externalUrl") not in (None, "") and external_url is None:
+        malformed = True
+    group_id: str | None = None
+    group_name: str | None = None
+    relationships = item.get("relationships", [])
+    try:
+        canonical_manga_id = str(UUID(manga_id))
+    except (ValueError, TypeError, AttributeError):
+        canonical_manga_id = manga_id
+    manga_owner_malformed = False
+    manga_owner_ids: set[str] = set()
+    if not isinstance(relationships, list):
+        malformed = True
+        relationships = []
+    for relation in relationships:
+        if not isinstance(relation, dict):
+            malformed = True
+            continue
+        if relation.get("type") == "manga":
+            try:
+                manga_owner_ids.add(str(UUID(relation.get("id"))))
+            except (ValueError, TypeError, AttributeError):
+                manga_owner_malformed = True
+            continue
+        if relation.get("type") != "scanlation_group":
+            continue
+        try:
+            group_id = str(UUID(relation.get("id")))
+        except (ValueError, TypeError, AttributeError):
+            malformed = True
+            continue
+        relation_attributes = relation.get("attributes")
+        if isinstance(relation_attributes, dict):
+            name = relation_attributes.get("name")
+            group_name = name if isinstance(name, str) and name.strip() else None
+    if manga_owner_malformed or any(
+        owner_id != canonical_manga_id for owner_id in manga_owner_ids
+    ):
+        return None
+    return {
+        "id": release_id,
+        "language": language,
+        "volume": volume,
+        "chapter": chapter,
+        "pages": raw_pages,
+        "isUnavailable": unavailable if isinstance(unavailable, bool) else None,
+        "internalEligible": unavailable is not True
+        and (unavailable is None or isinstance(unavailable, bool)),
+        "externalUrl": external_url,
+        "associationLabelsMalformed": volume_malformed or chapter_malformed,
+        "scanlationGroupId": group_id,
+        "scanlationGroupName": group_name,
+        "malformed": malformed,
+    }
+
+
+def _associate_releases(
+    entries: tuple[CatalogChapter, ...],
+    aggregate_payload: object,
+    releases: list[dict[str, Any]],
+    language: str,
+    feed_status: Literal["complete", "partial", "unknown"],
+    malformed_count: int,
+    observed_release_count: int,
+) -> tuple[dict[str, ChapterReleaseAvailability], ChapterLanguageCoverage]:
+    catalogs_by_id: dict[str, set[str]] = defaultdict(set)
+    aggregate_seen_ids: set[str] = set()
+    catalog_by_key = {entry.catalogKey: entry for entry in entries}
+    by_chapter: dict[str, list[CatalogChapter]] = defaultdict(list)
+    by_pair: dict[tuple[str | None, str], list[CatalogChapter]] = defaultdict(list)
+    for entry in entries:
+        if entry.chapter is None or entry.identityConfidence not in {
+            "aggregate_bucket",
+            "release_membership",
+        }:
+            continue
+        by_chapter[entry.chapter].append(entry)
+        by_pair[(entry.volume, entry.chapter)].append(entry)
+
+    records, _, _, _ = _collect_records(aggregate_payload)
+    for record in records:
+        aggregate_seen_ids.update(record.release_ids)
+        candidates = (
+            [
+                entry
+                for entry in by_chapter.get(record.chapter, [])
+                if entry.volume == record.volume or record.volume is None
+            ]
+            if record.chapter is not None
+            else []
+        )
+        if len(candidates) != 1:
+            continue
+        for release_id in record.release_ids:
+            catalogs_by_id[release_id].add(candidates[0].catalogKey)
+
+    unique_releases: dict[str, dict[str, Any]] = {}
+    conflicted_ids: set[str] = set()
+    for release in releases:
+        release_id = release["id"]
+        previous = unique_releases.get(release_id)
+        if previous is not None and previous != release:
+            conflicted_ids.add(release_id)
+        else:
+            unique_releases[release_id] = release
+    if conflicted_ids:
+        feed_status = "partial"
+
+    internal: dict[str, list[ChapterReleaseOption]] = defaultdict(list)
+    external: dict[str, list[ChapterReleaseOption]] = defaultdict(list)
+    matched_ids: set[str] = set()
+    uncertain_catalog_keys: set[str] = set()
+    unmatched = 0
+    for release_id in conflicted_ids:
+        uncertain_catalog_keys.update(catalogs_by_id.get(release_id, set()))
+        release = unique_releases[release_id]
+        pair = (release["volume"], release["chapter"])
+        candidates = by_pair.get(pair, []) if release["chapter"] is not None else []
+        if len(candidates) == 1:
+            uncertain_catalog_keys.add(candidates[0].catalogKey)
+    for release_id, release in unique_releases.items():
+        catalog_keys = catalogs_by_id.get(release_id, set())
+        if len(catalog_keys) > 1:
+            unmatched += 1
+            continue
+        catalog_key = next(iter(catalog_keys), None)
+        if catalog_key is not None:
+            matched_entry = catalog_by_key[catalog_key]
+            label_conflict = (
+                release["chapter"] is not None
+                and matched_entry.chapter is not None
+                and release["chapter"] != matched_entry.chapter
+            ) or (
+                release["volume"] is not None
+                and matched_entry.volume is not None
+                and release["volume"] != matched_entry.volume
+            )
+            if label_conflict:
+                uncertain_catalog_keys.add(catalog_key)
+                unmatched += 1
+                feed_status = "partial"
+                continue
+        if catalog_key is None and release_id not in aggregate_seen_ids:
+            pair = (release["volume"], release["chapter"])
+            candidates = by_pair.get(pair, []) if release["chapter"] is not None else []
+            if len(candidates) == 1 and not release.get(
+                "associationLabelsMalformed", False
+            ):
+                catalog_key = candidates[0].catalogKey
+        if catalog_key is None or release_id in conflicted_ids:
+            if catalog_key is None and release["chapter"] is not None:
+                uncertain_catalog_keys.update(
+                    entry.catalogKey
+                    for entry in by_chapter.get(release["chapter"], [])
+                    if (
+                        release["volume"] is None
+                        or entry.volume is None
+                        or entry.volume == release["volume"]
+                    )
+                )
+            unmatched += 1
+            continue
+        matched_ids.add(release_id)
+        option_fields = {
+            "releaseId": release_id,
+            "language": language,
+            "scanlationGroupId": release["scanlationGroupId"],
+            "scanlationGroupName": release["scanlationGroupName"],
+        }
+        if release["pages"] > 0 and release["internalEligible"]:
+            internal[catalog_key].append(
+                ChapterReleaseOption(**option_fields, mode="internal")
+            )
+        if release["externalUrl"] is not None:
+            external[catalog_key].append(
+                ChapterReleaseOption(
+                    **option_fields,
+                    mode="external",
+                    externalUrl=release["externalUrl"],
+                )
+            )
+
+    availability: dict[str, ChapterReleaseAvailability] = {}
+    for entry in entries:
+        internal_options = sorted(
+            internal[entry.catalogKey], key=lambda option: option.releaseId
+        )
+        external_options = sorted(
+            external[entry.catalogKey], key=lambda option: option.releaseId
+        )
+        if internal_options or external_options:
+            availability[entry.catalogKey] = ChapterReleaseAvailability(
+                status="available",
+                internalReleases=internal_options,
+                externalReleases=external_options,
+            )
+        elif (
+            entry.catalogKey not in uncertain_catalog_keys
+            and feed_status == "complete"
+            and entry.identityConfidence in {"aggregate_bucket", "release_membership"}
+        ):
+            availability[entry.catalogKey] = ChapterReleaseAvailability(
+                status="unavailable"
+            )
+        else:
+            availability[entry.catalogKey] = ChapterReleaseAvailability(
+                status="unknown"
+            )
+
+    coverage = ChapterLanguageCoverage(
+        language=language,
+        status=feed_status,
+        observedReleaseCount=observed_release_count,
+        uniqueReleaseCount=len(unique_releases),
+        matchedReleaseCount=len(matched_ids),
+        unmatchedReleaseCount=unmatched,
+        malformedReleaseCount=malformed_count,
+    )
+    return availability, coverage

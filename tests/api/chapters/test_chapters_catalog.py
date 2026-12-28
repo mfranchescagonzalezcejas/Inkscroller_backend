@@ -100,7 +100,7 @@ class _FakeMangaService:
 
 class _FakeChapterCatalogService:
     def __init__(self) -> None:
-        self.calls: list[tuple[str, dict, int, int]] = []
+        self.calls: list[tuple[str, dict, int, int, str | None]] = []
 
     async def get_catalog(
         self,
@@ -108,8 +108,9 @@ class _FakeChapterCatalogService:
         editorial_metadata: dict,
         limit: int = 200,
         offset: int = 0,
+        language: str | None = None,
     ) -> ChapterCatalogResponse:
-        self.calls.append((manga_id, editorial_metadata, limit, offset))
+        self.calls.append((manga_id, editorial_metadata, limit, offset, language))
         return _catalog_response(manga_id)
 
 
@@ -154,7 +155,7 @@ class TestMangaChapterCatalogRoute(unittest.TestCase):
         self.assertEqual(body["editorialMetadata"]["lastChapter"], "0")
         self.assertTrue(body["sourceProvenance"]["languageIndependent"])
         self.assertTrue(body["sourceProvenance"]["includeUnavailable"])
-        self.assertEqual(self.catalog_service.calls[0][2:], (10, 0))
+        self.assertEqual(self.catalog_service.calls[0][2:], (10, 0, None))
 
         operation = self.app.openapi()["paths"]["/chapters/manga/{manga_id}/catalog"][
             "get"
@@ -167,8 +168,29 @@ class TestMangaChapterCatalogRoute(unittest.TestCase):
         schema = self.app.openapi()["components"]["schemas"]["ChapterCatalogCoverage"]
         self.assertIn("editorialCompleteness", schema["properties"])
         parameter_names = {item["name"] for item in operation["parameters"]}
-        self.assertNotIn("language", parameter_names)
+        self.assertIn("language", parameter_names)
         self.assertNotIn("translatedLanguage[]", parameter_names)
+
+    def test_explicit_language_enriches_catalog_without_replacing_global_entries(self):
+        with TestClient(self.app) as client:
+            response = client.get(
+                f"/chapters/manga/{MANGA_ID}/catalog?language=es&limit=10"
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.catalog_service.calls[0][4], "es")
+        self.assertIn(
+            "language",
+            {
+                item["name"]
+                for item in self.app.openapi()["paths"][
+                    "/chapters/manga/{manga_id}/catalog"
+                ]["get"]["parameters"]
+            },
+        )
+        self.assertEqual(
+            response.json()["data"][0]["catalogKey"], "mdx-cat-v1:stable-key"
+        )
 
     def test_access_is_rechecked_before_catalog_cache_service_on_every_request(self):
         self.manga_service.mangas[MANGA_ID]["contentRating"] = "erotica"
@@ -202,6 +224,19 @@ class TestMangaChapterCatalogRoute(unittest.TestCase):
         self.assertEqual(too_small.status_code, 422)
         self.assertEqual(self.catalog_service.calls, [])
 
+    def test_explicit_language_is_validated_without_fallback(self):
+        with TestClient(self.app) as client:
+            invalid = client.get(
+                f"/chapters/manga/{MANGA_ID}/catalog?language=not_a_language_code"
+            )
+            normalized = client.get(
+                f"/chapters/manga/{MANGA_ID}/catalog?language=ES_la"
+            )
+
+        self.assertEqual(invalid.status_code, 422)
+        self.assertEqual(normalized.status_code, 200)
+        self.assertEqual(self.catalog_service.calls[0][4], "es-la")
+
 
 class TestWarmCatalogCacheAccessIsolation(unittest.TestCase):
     def test_denied_request_cannot_read_or_return_a_warm_global_catalog(self):
@@ -225,6 +260,7 @@ class TestWarmCatalogCacheAccessIsolation(unittest.TestCase):
                 }
             },
         }
+        client.get_chapters.return_value = {"data": [], "total": 0}
         catalog_service = ChapterCatalogService(client, cache)
         manga_service = _FakeMangaService(
             {
@@ -244,18 +280,26 @@ class TestWarmCatalogCacheAccessIsolation(unittest.TestCase):
 
         try:
             with TestClient(app) as test_client:
-                allowed = test_client.get(f"/chapters/manga/{MANGA_ID}/catalog")
+                allowed = test_client.get(
+                    f"/chapters/manga/{MANGA_ID}/catalog?language=es"
+                )
                 self.assertEqual(allowed.status_code, 200)
                 self.assertIsNotNone(cache.get(f"chapter-catalog:v1:global:{MANGA_ID}"))
-                warm = test_client.get(f"/chapters/manga/{MANGA_ID}/catalog")
+                warm = test_client.get(
+                    f"/chapters/manga/{MANGA_ID}/catalog?language=es"
+                )
                 self.assertEqual(warm.status_code, 200)
                 client.get_manga_aggregate.assert_awaited_once_with(MANGA_ID)
+                client.get_chapters.assert_awaited_once()
 
                 user_age = None
-                denied = test_client.get(f"/chapters/manga/{MANGA_ID}/catalog")
+                denied = test_client.get(
+                    f"/chapters/manga/{MANGA_ID}/catalog?language=es"
+                )
 
             self.assertEqual(denied.status_code, 403)
             client.get_manga_aggregate.assert_awaited_once_with(MANGA_ID)
+            client.get_chapters.assert_awaited_once()
             self.assertIsNotNone(cache.get(f"chapter-catalog:v1:global:{MANGA_ID}"))
         finally:
             app.dependency_overrides.clear()
