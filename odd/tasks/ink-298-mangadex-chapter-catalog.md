@@ -47,6 +47,13 @@ Bounds: at most 100 relation records/candidate UUIDs and one existing `get_manga
 
 Checks: directed/duplicate/malformed/self/unknown/wrong-resource relations; UUID separation; missing/restricted/malformed destinations; cross-age warm-cache isolation in both population orders; distinct target identities; partial/error upstream behavior; max candidate/bulk calls; cache admission; HTTP/OpenAPI and legacy routes; no enrichment or recursion. RED before source implementation, then GREEN; full repository gates and native RDD assessment.
 
+### S8 — WU3.5 MangaDex release association correction
+Authorized scope: correction of MangaDex release association and its hermetic regressions, plus this ODD record. Keep `catalogKey` and `identityConfidence` unchanged; do not merge ambiguous chapters; do not alter global catalog, ordering, pagination, language-stable keys, internal/external options, authorization, age-gating, privacy, limits, deadlines, cache, legacy endpoints, or work relationships. The user identified the root cause as `_associate_releases()` excluding editorially ambiguous entries before constructing release-membership indexes. Build membership evidence across relevant original aggregate records and prove an unambiguous correspondence to final catalog entries; preserve legitimate bucket reconciliation. UUID conflicts must consider all relevant final entries, including ambiguous entries. Positive availability is allowed only when membership and release eligibility are demonstrated. Keep label fallback strictly conservative, never match only on chapter number, reject contradictory associations and incompatible duplicates, and keep `unknown` when evidence is insufficient. Distinguish a release associated to an entry from an actually readable internal/external option.
+
+Hermetic sanitized fixtures derived from the verified evidence must assert conditional target counts: Death Note ES 10/10, Death Note EN 5/5, Solo Leveling EN 24/24. Also cover UUID reuse across incompatible entries, conflict between resolved and ambiguous entries, contradictory labels, null volume, compatible/incompatible duplicates, legitimate bucket reconciliation, positive availability on ambiguous identity, partial/incomplete feed, missing translations, both release modes, associated-but-not-readable release, key/pagination/coverage stability, authorization and security regressions. Targets are conditional on membership and eligibility; never force associations to satisfy counts. Tests must perform no external calls. Required gates: Ruff check/format, mypy, full pytest coverage >=75%, and `git diff --check`.
+
+Independent follow-up C1–C4: use the recovered aggregate/feed structure rather than the same generic shape for every fixture. Solo Leveling retains volume 1 chapters 0–15, count/others multiplicity, isUnavailable values, UUID membership, chapters 1–15 ambiguous against the missing-volume buckets, 24 feed releases distributed 3 each to chapters 0–3 and one each to 4–15. Audit `membership_complete`, `malformed_count`, and `contradictory` independently; invalid release membership or contradictory labels remain blocked. Index missing-volume reconciliation by chapter to avoid a whole-catalog scan per record. Confirm `unavailable` on ambiguous identity only when exact association and complete evidence prove no readable option; partial evidence remains `unknown`.
+
 ## Tasks
 - T1 (S1) — inline — completed — WU3.1 committed at `5882f9ecf82e56b05e33fd53da10c6fef56a352c`, tree `70f3044a2d548f6fb9b38ef6f3021bff2a91335b`; final validation and RDD assessment recorded in L7; Risk: none; commit: `5882f9ecf82e56b05e33fd53da10c6fef56a352c`.
 - T2 (S2) — inline — completed — initial WU3.1 design proposal retained as historical context; WU3.3 allocation corrected by S5/L8; commit: none.
@@ -55,6 +62,7 @@ Checks: directed/duplicate/malformed/self/unknown/wrong-resource relations; UUID
 - T5 (S3-S4) — inline — completed — WU3.2 verified checkpoint `648ff42eea757e3e6733261760654c0466e60444` / tree `a6807f3aaf27f1f5c947f0e9104ad19d3cf9a430`; 441 tests, 87.07% coverage, residual gates PASS, RDD medium/under_budget/review_due=false; commit: `648ff42eea757e3e6733261760654c0466e60444`.
 - T6 (S6) — inline — completed — language-specific release availability shipped as additive enrichment; focused RED/GREEN and all required repository gates passed; Risk: none (optional query/response fields preserve existing consumers; pagination is sequential and covered by deterministic tests); commit: none.
 - T7 (S7) — inline — partial; C1–C7 corrections and functional gates pass, final independent terminal verification and RDD are deferred as instructed — dedicated related-work endpoint with canonical directed relation normalization, raw relation cache and per-response bulk destination authorization; Risk: item 2 (both source and destination access decisions must fail closed); commit: none.
+- T8 (S8) — inline — in progress — reopened for approved C1–C4 independent-review follow-up; faithful fixtures and RED/GREEN regressions are complete, full quality gates pass, final ODD evidence and native candidate review remain; Risk: none (no authorization, persistence, or response-schema changes); commit: none.
 
 ## Log
 ### L1 — User request (verbatim)
@@ -1133,4 +1141,380 @@ RED: `python -m pytest -q --tb=no tests/services/test_manga_related_works.py -k 
 
 GREEN: added the minimal source-ID binding using existing `_canonical_uuid` before source authorization metadata and before relation-cache access. Inconsistent identity returns empty `unknown` with only the requested `mangaId`; relation cache, relation retrieval and bulk hydration are untouched. A successful response with `data: null` remains a confirmed 404; explicit HTTP 403/404 remain mapped to their established statuses. Matching canonical source IDs retain existing behavior.
 
+### L19 — WU3.5 user request and approval summary
+User request (verbatim):
+
+Implementa la corrección funcional completa de WU3.5.
+
+Baseline verificada: rama `fix/298-wu35-release-association`, base `c8af410f88608cb469a19dec967c7c090473527c`, MR anterior !70 integrado, baseline de 523 tests, RDD globalmente habilitado. Evidencias: `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/upstream-reconciliation.6H33bgFB` y `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/functional.81vEjvCa`. Verificar SHA256SUMS antes de usar evidencias.
+
+Causa raíz: `_associate_releases()` excluye entradas con identidad editorial ambigua antes de construir el índice de pertenencia de releases, produciendo falsos negativos pese a que el UUID pertenezca inequívocamente a una entrada aggregate. Observados: Death Note ES 0/10; Death Note EN 0/5; Solo Leveling EN 3/24.
+
+Auditar `_associate_releases`, `_collect_records` y la construcción del catálogo. Separar identidad editorial de pertenencia de releases; construir índice sin excluir anticipadamente entradas ambiguas; conservar reconciliación legítima de buckets; detectar conflictos UUID en todas las entradas relevantes, resueltas o ambiguas; permitir disponibilidad positiva cuando pertenencia y elegibilidad estén demostradas; conservar fallback por etiquetas estrictamente conservador; prohibido fallback solo por número de capítulo; rechazar asociaciones contradictorias, duplicados incompatibles y pertenencias no inequívocas; mantener `unknown` con evidencia insuficiente; distinguir release asociada de release legible. No basta con eliminar el filtro `identityConfidence`: garantizar correspondencia inequívoca entre registros originales y entradas finales.
+
+Invariantes: no modificar `catalogKey` ni `identityConfidence`; no fusionar capítulos ambiguos; no modificar catálogo global, orden, paginación ni claves estables entre idiomas; mantener opciones internas/externas, autorización, age gate, privacidad, límites, deadlines, caché y endpoints legacy; no modificar relaciones entre obras.
+
+Usar fixtures herméticas sanitizadas derivadas de evidencias. Verificar Death Note ES 10/10; Death Note EN 5/5; Solo Leveling EN 24/24; UUID en entradas incompatibles; conflicto entre resuelta y ambigua; etiquetas contradictorias; volumen null; duplicados compatibles/incompatibles; reconciliación legítima; identidad ambigua con disponibilidad positiva; feed parcial/incompleto; ausencia de traducciones; releases internas/externas; asociada sin opción legible; estabilidad de claves, paginación y cobertura; autorización y regresiones de seguridad. Las metas numéricas dependen de pertenencia y elegibilidad; no forzar asociaciones. Sin llamadas externas.
+
+Quality gate con venv: `ruff check app/ main.py tests/`, `ruff format --check app/ main.py tests/`, `mypy app/ main.py`, `python -m pytest --cov=app --cov-report=term-missing tests/`, `git diff --check`. Mantener los 523 tests existentes y añadir regresiones. Actualizar este documento con causa, corrección, invariantes, pruebas y límites. Ejecutar RDD nativo para el candidato nuevo, no reutilizar acknowledgement anterior, conservar evidencias/hashes/estado y no consumir aprobación definitiva antes de revisión independiente. Fuera de alcance: rate limiting, persistencia, Flutter/Android, CI/CD/autodeploy, infraestructura, proveedores nuevos, PROD y refactorizaciones no necesarias. Entregar causa, paths, diff, regresiones, quality gate, evidencias/hashes, RDD y riesgos. Sin commit, push, MR, merge ni deploy; detenerse ante cambio de base, conflicto o ampliación de alcance.
+
+### L20 — User approval and local reproduction protocol summary
+Confirmo y apruebo explícitamente el alcance correctivo de INK-298 WU3.5 como responsable del proyecto.
+
+La aprobación se limita a la asociación de releases MangaDex y sus regresiones, conservando todos los invariantes y restricciones del prompt anterior.
+
+La regresión está confirmada en DEV sobre el SHA exacto `c8af410f88608cb469a19dec967c7c090473527c`. Evidencias: `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/functional.81vEjvCa` y `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/upstream-reconciliation.6H33bgFB`. Resultados observados: Death Note ES 0/10; Death Note EN 0/5; Solo Leveling EN 3/24; las 39 releases presentan pertenencia única por UUID a un par volumen/capítulo del aggregate recuperado.
+
+Todavía no existe evidencia de reproducción hermética local sobre la baseline limpia. La secuencia autorizada es: (1) verificar HEAD, rama, worktree y hashes; (2) seguir RDD nativo aplicable para registrar aprobación; (3) construir fixtures herméticas sanitizadas; (4) añadir tests antes de tocar código productivo; (5) ejecutar contra implementación original y demostrar RED; (6) conservar comando, salida, código de retorno, SHA baseline y hashes de tests/fixtures; (7) continuar con corrección y GREEN solo si se reproduce y se cumplen precondiciones RDD; (8) ejecutar quality gates, documentación ODD y revisión RDD del candidato definitivo.
+
+Si no se reproduce localmente, detenerse y presentar diagnóstico: no forzar un test fallido ni declarar una precondición satisfecha sin evidencia. No realizar commit, push, MR, merge, despliegue ni acknowledgement definitivo. Mantener restricciones anteriores y no desactivar RDD.
+
+Approval was given explicitly in chat by the project owner. Baseline branch/HEAD/worktree and both evidence inventories were re-verified before this entry. RDD mode is on globally. The local hermetic reproduction is still pending; no product-code change is authorized before the RED proof.
+
+### L21 — WU3.5 request (verbatim)
+# INK-298 — WU3.5: MangaDex release association correction
+
+Implementa la corrección funcional completa de WU3.5.
+
+## Baseline verificada
+
+- Rama: `fix/298-wu35-release-association`
+- Base: `c8af410f88608cb469a19dec967c7c090473527c`
+- MR anterior: !70, integrado.
+- Baseline: 523 tests.
+- RDD: habilitado globalmente.
+
+Evidencias:
+- `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/upstream-reconciliation.6H33bgFB`
+- `~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/functional.81vEjvCa`
+
+Verifica los SHA256SUMS antes de utilizar las evidencias.
+
+## Causa raíz
+
+`_associate_releases()` excluye entradas con identidad editorial ambigua antes de construir el índice de pertenencia de releases.
+
+Esto provoca falsos negativos incluso cuando el UUID de una release pertenece inequívocamente a una entrada del aggregate.
+
+Resultados observados:
+
+| Fixture | Asociadas actualmente | Objetivo |
+|---|---:|---:|
+| Death Note ES | 0 | 10 |
+| Death Note EN | 0 | 5 |
+| Solo Leveling EN | 3 | 24 |
+
+## Implementación
+
+1. Audita `_associate_releases`, `_collect_records` y la construcción del catálogo.
+2. Separa la identidad editorial de la pertenencia de releases.
+3. Construye el índice de pertenencia sin excluir anticipadamente entradas ambiguas.
+4. Conserva la reconciliación legítima de buckets existente.
+5. Detecta conflictos de UUID considerando todas las entradas relevantes, no únicamente las resueltas.
+6. Permite disponibilidad positiva cuando la pertenencia y la elegibilidad de una release estén demostradas.
+7. Conserva la asociación por etiquetas estrictamente conservadora.
+8. No introduzcas fallback basado únicamente en número de capítulo.
+9. Rechaza asociaciones contradictorias, duplicados incompatibles y pertenencias no inequívocas.
+10. Mantén `unknown` cuando la evidencia sea insuficiente.
+11. Distingue release asociada de release efectivamente legible.
+
+No soluciones el defecto simplemente eliminando el filtro de identityConfidence. Debes garantizar una correspondencia inequívoca entre los registros originales y las entradas finales del catálogo.
+
+## Invariantes
+
+- No modificar catalogKey ni identityConfidence.
+- No fusionar capítulos ambiguos.
+- No modificar catálogo global, orden ni paginación.
+- Mantener claves estables entre idiomas.
+- Mantener opciones internas y externas.
+- Mantener autorización, age gate y privacidad.
+- Mantener límites, deadlines y caché.
+- Mantener compatibilidad con endpoints legacy.
+- No modificar relaciones entre obras.
+
+## Tests
+
+Utiliza fixtures herméticas sanitizadas derivadas de las evidencias recuperadas.
+
+Verifica:
+
+- Death Note ES: objetivo 10/10 releases.
+- Death Note EN: objetivo 5/5 releases.
+- Solo Leveling EN: objetivo 24/24 releases.
+- UUID presente en múltiples entradas incompatibles.
+- UUID conflictivo entre entradas resueltas y ambiguas.
+- Etiquetas contradictorias.
+- Volumen null.
+- Duplicados compatibles e incompatibles.
+- Reconciliación legítima de buckets.
+- Identidad editorial ambigua con disponibilidad positiva.
+- Feed parcial o incompleto.
+- Ausencia de traducciones.
+- Releases internas y externas.
+- Release asociada sin opción legible.
+- Estabilidad de claves, paginación y cobertura.
+- Autorización y regresiones de seguridad.
+
+Los objetivos numéricos están condicionados a que las validaciones de pertenencia y elegibilidad se cumplan. No fuerces asociaciones para satisfacer contadores.
+
+No realices llamadas externas durante los tests.
+
+## Quality gate
+
+Ejecuta con el entorno virtual del proyecto:
+
+- `ruff check app/ main.py tests/`
+- `ruff format --check app/ main.py tests/`
+- `mypy app/ main.py`
+- `python -m pytest --cov=app --cov-report=term-missing tests/`
+- `git diff --check`
+
+Mantén los 523 tests existentes y añade las regresiones necesarias.
+
+## Documentación y RDD
+
+Actualiza `odd/tasks/ink-298-mangadex-chapter-catalog.md` con causa raíz, corrección, invariantes, pruebas y limitaciones.
+
+Ejecuta RDD nativo mediante Gentle AI siguiendo la autoridad vigente del nuevo candidato. No reutilices ni repitas el acknowledgement del candidato anterior.
+
+Conserva evidencias, hashes y estado de revisión. No consumas la aprobación definitiva antes de la revisión independiente.
+
+## Fuera de alcance
+
+- Rate limiting.
+- Persistencia del progreso.
+- Flutter y Android nativo.
+- CI/CD y autodeploy.
+- Infraestructura.
+- Nuevos proveedores.
+- PROD.
+- Refactorizaciones no necesarias.
+
+## Entrega
+
+Realiza implementación, tests, documentación y RDD en un único bloque de trabajo.
+
+Entrega:
+
+- Causa raíz definitiva.
+- Archivos modificados.
+- Diff y alcance.
+- Resultados de regresión.
+- Quality gate completo.
+- Evidencias y SHA256.
+- Estado RDD.
+- Riesgos y limitaciones pendientes.
+
+No hagas commit, push, MR, merge ni despliegue. Detente ante cambios de base, conflictos o necesidad de ampliar el alcance.
+
+### L22 — User approval and reproduction protocol (verbatim)
+Confirmo y apruebo explícitamente el alcance correctivo de INK-298 WU3.5 como responsable del proyecto.
+
+La aprobación se limita a la asociación de releases MangaDex y sus regresiones, conservando todos los invariantes y restricciones del prompt anterior.
+
+Respecto a la reproducción:
+
+La regresión está confirmada en DEV sobre el SHA exacto:
+
+`c8af410f88608cb469a19dec967c7c090473527c`
+
+Evidencias de aceptación funcional:
+
+`~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/functional.81vEjvCa`
+
+Evidencias de reconciliación directa con MangaDex:
+
+`~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/upstream-reconciliation.6H33bgFB`
+
+Resultados observados:
+
+- Death Note ES: 0/10 releases asociadas.
+- Death Note EN: 0/5 releases asociadas.
+- Solo Leveling EN: 3/24 releases asociadas.
+- Las 39 releases presentan pertenencia única por UUID a un par volumen/capítulo del aggregate recuperado.
+
+Sin embargo, todavía no existe evidencia de reproducción hermética local sobre la baseline limpia.
+
+Por tanto, autorizo la siguiente secuencia:
+
+1. Verifica nuevamente HEAD, rama, worktree y hashes.
+2. Sigue el procedimiento RDD nativo aplicable para registrar la aprobación del alcance.
+3. Construye fixtures herméticas sanitizadas a partir de las evidencias.
+4. Añade primero los tests de regresión, sin modificar código productivo.
+5. Ejecuta los tests contra la implementación original y demuestra el estado RED.
+6. Conserva el comando, salida, código de retorno, SHA de baseline y hashes de los tests y fixtures.
+7. Si la reproducción confirma el defecto y las precondiciones RDD están satisfechas, continúa con la implementación correctiva y el estado GREEN.
+8. Ejecuta los quality gates completos, documentación ODD y revisión RDD del candidato definitivo.
+
+Si no consigues reproducir el defecto localmente, detente y presenta el diagnóstico. No fuerces artificialmente un test fallido ni declares una precondición satisfecha sin evidencia.
+
+No realices commit, push, MR, merge, despliegue ni acknowledgement definitivo.
+
+Mantén todas las restricciones anteriores y no desactives RDD.
+
+### L23 — WU3.5 implementation and functional evidence
+Baseline was rechecked immediately before work: branch `fix/298-wu35-release-association`, HEAD `c8af410f88608cb469a19dec967c7c090473527c`, clean worktree before ODD/test edits. Both supplied SHA256SUMS inventories verified; all listed evidence files matched. RDD status was on (global). No upstream HTTP request was made.
+
+Sanitized hermetic fixtures are generated with deterministic synthetic UUIDs and evidence-derived null-volume/exact-UUID-membership shapes; no titles, artwork, users or upstream payloads are copied. The fixture assertions model 10 Death Note ES, 5 Death Note EN and 24 Solo Leveling EN unique eligible release memberships. Test source SHA at the corrected baseline RED run: `7a1ac229d0b2c94a653bd153fade99396222fa5cd08cddcc97caf828bcf4d6a0`.
+
+RED was run with the original service source loaded from exact baseline `c8af410f88608cb469a19dec967c7c090473527c` in-process, while executing the new hermetic test file. Command: `venv/bin/python -c 'import subprocess, pytest; import app.services.chapter_catalog_service as module; baseline = subprocess.run(["git", "show", "c8af410f88608cb469a19dec967c7c090473527c:app/services/chapter_catalog_service.py"], check=True, capture_output=True, text=True).stdout; exec(compile(baseline, str(module.__file__), "exec"), module.__dict__); raise SystemExit(pytest.main(["-q", "tests/services/test_chapter_catalog_service.py", "-k", "sanitized_evidence_targets or uuid_conflict_includes_ambiguous or associated_release_without_readable"]))'`. Exit 1: 4 failed, 2 passed, 53 deselected, 3 subtests passed. The baseline returned 0/10, 0/5 and 0/24 membership matches for the sanitized ambiguous-entry fixtures; UUID reuse across resolved and ambiguous final entries was incorrectly allowed to associate; this is a deterministic local reproduction, not a forced failure.
+
+Correction: build aggregate UUID membership across all numbered final entries, independently of editorial confidence. Each original record must have complete, non-malformed, non-contradictory membership and exactly one final-entry correspondence. Exact `(volume, chapter)` mapping is primary. A missing-volume record maps to a reconciled explicit-volume `release_membership` entry only when the exact complete UUID sets match. Invalid/ambiguous membership blocks all involved IDs. UUID reuse across multiple final keys is conflict/partial and cannot associate. Pair fallback remains exact and only for resolved entries; chapter-only fallback remains prohibited. Label-only plausible matches can make availability unknown but never attach a release. Positive readable internal/external options are emitted for uniquely proven UUID membership even when the editorial identity is ambiguous. `matchedReleaseCount` counts proven association, while `status: available` still requires an eligible positive reading option; a complete, uniquely associated but unreadable release has no options and reports unavailable.
+
+The focused service/API command passed: 66 passed, 19 subtests, one pre-existing pytest `asyncio_mode` warning. Final required gates: `venv/bin/ruff check app/ main.py tests/` PASS; `venv/bin/ruff format --check app/ main.py tests/` PASS (74 files); `venv/bin/mypy app/ main.py` PASS (38 files); `venv/bin/python -m pytest --cov=app --cov-report=term-missing tests/` PASS (526 passed, 86.42% coverage, four existing warnings; threshold 75%); `git diff --check` PASS. Existing warnings: unknown pytest `asyncio_mode` and Pydantic `__fields_set__` deprecation. One intermediate mypy run caught two `dict.get` tuple type errors; explicit label type guards fixed them, and all final gates passed.
+
+At this checkpoint the three modified paths are `app/services/chapter_catalog_service.py`, `tests/services/test_chapter_catalog_service.py`, and this ODD document. The test/fixture source SHA is `ec0d3bb30a76564f38290d48913b18f941e81dca9b5e3fd0bd29e0b99d8573db`; service source SHA is `2a56a0b81cab8dbd9542f7effc6dd9195de34ed330fca7e5b9dd946f5ad9f115`; ODD file SHA before this append is `d6c64fec74d226e7d7985adce21720368ccb932f71ac4cdcf238336278cd88ea`. No changes were made to catalog keys, identity confidence, aggregate catalog normalization, authorization, age-gating, privacy, pagination, cache, deadlines, legacy routes or related-work behavior. Final candidate RDD assessment and review are still pending; no review acknowledgement was made.
+
+### L24 — Native RDD consent handoff blocker
+Final functional candidate assessment: `gentle-ai.review-assessment/v1`, risk `medium`, `changed_paths: 3`, `changed_lines: 496`, `review_due: false`, `review_due_reason: under_budget`; RDD mode remained on globally. Because the user explicitly requested review, selectorless native v2 STATUS offered a fresh review for target `sha256:3f54dabc7999f95917f5d3fdee2c9cf8a446e02342eedb88a493928b85cc7886` with resilience, readability and reliability lenses. The exact provider-issued START returned `gentle-ai.review-integration.consent/v3` with `action: consent_required`; no choice was invoked and no consent was presented.
+
+The mandatory installed-skill file `/home/merce/.claude/skills/_shared/provider-defect-report.md` was not present. Per the provider-defect handoff rule, no defect report, user consent prompt, or GitHub operation was performed. The START consent envelope remains in the session tool evidence; the target identity above belongs to the pre-L24 candidate and is stale after this ODD update. Do not reuse it, infer consent, acknowledge, or resume review from prose. A fresh native assessment/STATUS and separate user-scoped consent are required only after the provider skill becomes available. The WU3.5 functional implementation and quality gates are complete; the full task remains partial solely because independent RDD review could not safely proceed.
+
+### L25 — Final local evidence inventory
+After L24, `git diff --check` passed and the worktree remains on the original baseline HEAD with only the three intended unstaged paths. Final source SHA256: `2a56a0b81cab8dbd9542f7effc6dd9195de34ed330fca7e5b9dd946f5ad9f115`; final test/fixture-source SHA256: `ec0d3bb30a76564f38290d48913b18f941e81dca9b5e3fd0bd29e0b99d8573db`; final ODD document SHA256 before this L25 append: `d08162b9c67896523b65f35e409b603140932110ea9639fc3e68095aa2d24ad9`. No staging, commit, push, MR, merge, deployment, external HTTP, or acknowledgement occurred.
+
 Focused regression command passed (67 tests, 214 subtests, one existing warning). Full suite passed (523 tests, 86.99% coverage, four existing warnings; threshold >=75%). Ruff check passed; mypy passed (38 source files). Ruff format check initially identified the new test file as needing formatting; `ruff format` normalized only that unstaged test file and the subsequent format check passed (74 files). Final `git diff --check` and `git diff --cached --check` passed. C8-only unstaged diff is 167 insertions/0 deletions across `app/services/chapter_catalog_service.py`, `tests/services/test_manga_related_works.py`, and this ODD document. No external probes, dependency changes or RDD commands were performed. Staged C1–C7 identity remained unchanged through validation.
+
+### L26 — WU3.5 independent review follow-up C1–C4 (verbatim)
+# INK-298 WU3.5 — Independent review follow-up C1–C4
+
+La validación independiente ha confirmado la integridad del candidato y 66 tests + 19 subtests PASS.
+
+Baseline: `c8af410f88608cb469a19dec967c7c090473527c`.
+
+Rama: `fix/298-wu35-release-association`.
+
+Evidencias independientes:
+`~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/wu35-independent.khyHN02Z`
+
+Verifica SHA256SUMS y confirma que el candidato actual coincide con candidate.patch antes de modificarlo.
+
+## C1 — Fidelidad de las regresiones
+
+El helper actual genera una estructura sintética idéntica para Death Note y Solo Leveling. No reproduce la estructura real de Solo Leveling.
+
+Utiliza las respuestas locales recuperadas en:
+
+`~/.local/state/devdigi-validation/ink-298-dev-final.4an9uSX9/upstream-reconciliation.6H33bgFB`
+
+Construye fixtures sanitizadas que preserven la estructura relevante, incluyendo volumen, capítulo 0, multiplicidad de releases, count, others, isUnavailable, UUID membership y buckets ambiguos.
+
+Solo Leveling debe preservar sus 24 releases distribuidas entre los capítulos 0–15 del volumen 1.
+
+Distingue claramente los resultados de la baseline hermética de los resultados históricos DEV. No fuerces los contadores.
+
+Comprueba también que las tres asociaciones positivas originales de Solo Leveling no se pierden.
+
+## C2 — Pertenencia incompleta
+
+Audita el bloqueo global de UUID cuando membership_complete es false, malformed_count es positivo o contradictory es true.
+
+Determina mediante tests si se están descartando pertenencias inequívocas legítimas.
+
+Mantén el rechazo de conflictos reales y evita falsos positivos. No relajes las protecciones sin evidencia.
+
+## C3 — Complejidad
+
+Audita el bucle anidado de reconciliación de registros con volumen ausente.
+
+Conserva una asociación indexada y evita recorridos completos del catálogo por cada registro cuando sea posible.
+
+Añade una regresión determinista de catálogo grande si resulta necesaria. No introduzcas benchmarks frágiles basados únicamente en tiempo de ejecución.
+
+## C4 — Semántica de disponibilidad
+
+Audita associated_catalog_keys en la decisión de unavailable.
+
+Añade casos que distingan:
+
+- Identidad resuelta con release asociada no legible.
+- Identidad ambigua con release asociada no legible.
+- Identidad ambigua con opción positiva demostrada.
+- Feed parcial o evidencia insuficiente.
+- UUID contradictorio y pertenencia conflictiva.
+
+Conserva unknown cuando no se pueda demostrar disponibilidad negativa.
+
+## Procedimiento
+
+Reproduce primero cualquier defecto adicional mediante RED antes de corregirlo. Si un hallazgo no constituye un defecto, aporta evidencia y no modifiques código innecesariamente.
+
+Ejecuta los quality gates completos y actualiza ODD antes de generar la identidad definitiva del candidato RDD.
+
+## Resolución del bloqueo RDD
+
+El archivo obligatorio provider-defect-report.md sí existe en:
+
+- `/home/merce/.config/opencode/skills/_shared/provider-defect-report.md`
+- `/home/merce/.agents/skills/_shared/provider-defect-report.md`
+
+Utiliza la skill correspondiente a OpenCode y verifica sus instrucciones y procedencia.
+
+No busques exclusivamente en `.claude/skills`. No copies archivos ni modifiques la instalación global. No reinstales GGA ni desactives RDD.
+
+El START anterior está obsoleto. Genera una nueva preflight nativa sobre el candidato definitivo después de terminar código, tests y ODD.
+
+Si aparece un gate de consentimiento, presenta el consentimiento exacto emitido por el proveedor y espera autorización explícita. No lo infieras ni lo ejecutes automáticamente.
+
+No hagas acknowledgement, commit, push, MR, merge ni despliegue.
+
+Entrega los resultados C1–C4, contadores RED/GREEN exactos, quality gates, hashes, estado RDD y limitaciones pendientes.
+
+### L27 — Presupuesto puntual autorizado (verbatim)
+Autorizo explícitamente una excepción puntual al presupuesto RDD de 400 líneas modificadas para INK-298 WU3.5, incluyendo las correcciones C1–C4.
+
+Autorizo completar el candidato acumulado actual de 789 líneas modificadas y las actualizaciones estrictamente necesarias de tests y documentación ODD, sin dividir artificialmente el trabajo.
+
+La excepción se limita exclusivamente a este candidato, rama y alcance funcional. No autoriza cambios globales en RDD, ampliaciones funcionales, refactorizaciones adicionales ni excepciones para futuros candidatos.
+
+Continúa con la siguiente secuencia:
+
+1. Verifica la integridad de la baseline y las evidencias anteriores.
+2. Presenta los resultados RED/GREEN exactos de C1–C4.
+3. Confirma los contadores finales de Death Note ES, Death Note EN y Solo Leveling EN.
+4. Confirma que las tres asociaciones positivas originales de Solo Leveling se conservan.
+5. Ejecuta todos los quality gates:
+   - Ruff check.
+   - Ruff format --check.
+   - Mypy.
+   - Suite completa pytest con cobertura.
+   - Git diff --check.
+6. Actualiza la documentación ODD, incluyendo la autorización puntual de presupuesto, los resultados y las limitaciones.
+7. Presenta el desglose final de líneas modificadas por archivo, diferenciando código productivo, tests y documentación.
+8. Congela el candidato definitivo y calcula sus hashes.
+9. Genera una nueva assessment y preflight RDD nativa sobre ese candidato exacto.
+10. Utiliza la skill provider-defect-report.md instalada para OpenCode.
+11. Si el proveedor devuelve un gate de consentimiento, presenta el consentimiento exacto y espera autorización explícita.
+
+La excepción de presupuesto no constituye consentimiento para START, aprobación de la revisión ni acknowledgement.
+
+No reutilices el START obsoleto.
+
+No modifiques el candidato después de generar su identidad RDD definitiva. Guarda las evidencias posteriores fuera del worktree.
+
+No hagas commit, push, MR, merge, despliegue ni acknowledgement.
+
+Entrega el informe completo y detente ante cualquier nuevo bloqueo o ampliación de alcance.
+
+### L28 — C1–C4 regression and quality evidence
+Baseline/evidence revalidation: branch `fix/298-wu35-release-association`, HEAD `c8af410f88608cb469a19dec967c7c090473527c`; the repository remains at this base commit. The previous upstream-reconciliation, functional, and independent-review SHA256SUMS inventories all verified. Before follow-up edits, the independent `candidate.patch` and exact worktree diff hash matched `e56672ea0417034791af9b4bb3b60232b69b277e34cbbbbf39e2fc2fd24a17d2`. No evidence source was changed and no network request was made.
+
+C1 fixture fidelity: the sanitized Solo Leveling fixture preserves volume 1 chapters 0–15; aggregate release counts `(41,42,35,30,25,25,22,23,21,20,17,15,14,14,14,14)`; matching UUID subsets; release multiplicity `(3,3,3,3,1×12)`; `others`; and the observed unavailable flags. Missing-volume chapters 1–15 create the ambiguity, while chapter 0 remains the resolved bucket with three independent positive feed releases. Death Note fixtures keep null-volume memberships and explicit volume 1/12 competing buckets. No titles, artwork, users, real UUIDs, or raw provider payload are copied. The exact-base RED test dynamically loads `c8af410f88608cb469a19dec967c7c090473527c` service code with `git show`: exit 1, Death Note ES 0/10, Death Note EN 0/5, Solo Leveling EN 3/24. These local hermetic baseline results are recorded separately from the historical DEV observations (also 0/10, 0/5, 3/24). Candidate GREEN verifies 10/10, 5/5, 24/24; Solo Leveling chapter 0 keeps all three external options.
+
+C2 RED: `test_malformed_aggregate_availability_does_not_invalidate_exact_membership` failed with `matchedReleaseCount=0` instead of 1 when the aggregate had a valid exact `id`/`others`/`count` set but malformed `isUnavailable`. Existing malformed UUID/count-mismatch and contradictory membership tests remained the negative controls. GREEN: membership completeness now excludes unrelated `isUnavailable` parsing errors, while the entry remains ambiguous and aggregate coverage partial; exact membership plus eligible release evidence can still be positive. Incomplete UUID/count sets and contradictory records remain blocked.
+
+C3 RED: the deterministic 250-entry reconciliation test counted four full entry-collection iterations instead of the expected three (catalog index construction, chapter index construction, final availability projection). GREEN: missing-volume reconciliation now iterates only `by_chapter[chapter]`; the count is exactly three. No timing benchmark was introduced.
+
+C4: no additional production change was needed. Focused controls pass for a resolved associated-but-unreadable release, an ambiguous associated-but-unreadable release (`unavailable` only with a complete feed), partial feed (`unknown`), an ambiguous exact positive, and conflicting UUID membership (`partial`/not attached). An unavailable result is not emitted when completeness, unique association, or lack of a readable option is not proven.
+
+Follow-up focus: `venv/bin/python -m pytest -q tests/services/test_chapter_catalog_service.py tests/api/chapters/test_chapters_catalog.py` PASS (69 passed, 19 subtests, one existing `asyncio_mode` warning). Full suite after final source normalization: `venv/bin/python -m pytest --cov=app --cov-report=term-missing tests/` PASS (529 passed, 86.85% coverage, four existing warnings; threshold 75%). Ruff check and format check passed (74 files); mypy passed (38 files). Existing warnings remain the unknown pytest `asyncio_mode` option and Pydantic `__fields_set__` deprecation. The one-off 400-line exception is limited to this candidate by L27. The OpenCode provider-defect skill at `/home/merce/.config/opencode/skills/_shared/provider-defect-report.md` declares author `gentleman-programming`, Apache-2.0, version 1.0; its `.agents` copy has identical SHA256 `8b0d62d7e54fd406f1ecddeb2e6f80fd4e275b5e49a965fb5d025ba3a9f94985`. The evidence fixtures are deterministic synthetic UUID datasets preserving the recovered structure, not full raw payload copies; no live MangaDex request was made. Final post-document `git diff --check` and candidate hash inventory are recorded after the ODD update. Risk remains `none`; no catalog keys, identity confidence, authorization, privacy, cache/deadlines, pagination, legacy routes or work relationships changed.
+
+### L29 — C5 advisory reliability closure
+
+Pre-C5 identity was verified and privately checkpointed before test changes: branch `fix/298-wu35-release-association`, HEAD `c8af410f88608cb469a19dec967c7c090473527c`, exactly three unstaged paths, no staged paths, prior patch SHA256 `1940d33e365586cb292e48042f1e8ec7e29f8487ce2d482cb88325bb151cc1cf`. The exact prior binary patch and advisory report are preserved under `~/.local/state/devdigi-validation/ink-298-wu35-c5-pre-20261230/`; the report hash matches the supplied `b24db44cc3dc3ead86eeb09aa451fd8cc5128f4addcfdfd73e6146e80ebfe872`. Original C1–C4 evidence remains the L28 record above.
+
+The advisory reliability gap was closed in the test file only. `_death_note_membership_fixture` now records expected release UUID → missing-volume `(None, chapter)` relationships directly as it creates those aggregate memberships, independent of production association code. The Death Note ES/EN regression compares the exact actual UUID-to-catalogKey map with those expected targets, proves every expected UUID appears exactly once, rejects extras, and checks each target catalogKey resolves to the expected volume/chapter pair. The existing 10/10 and 5/5 matched-release assertions remain. Shared ES/EN catalog pairs are asserted to retain identical catalogKeys, including missing-volume and explicit-volume pairs.
+
+Assertion sensitivity is exercised with synthetic maps for swapped releases, duplicate UUID, wrong volume/chapter, omitted release, and unexpected extra release; each mutation must raise an assertion failure. No temporary production mutation or live MangaDex request was used. No production defect was found and `app/services/chapter_catalog_service.py` was not changed. The two advisory readability observations remain explicitly non-blocking and out of scope.
+
+Focused validation after test normalization: `venv/bin/python -m pytest -q tests/services/test_chapter_catalog_service.py tests/api/chapters/test_chapters_catalog.py` PASS (70 passed, 24 subtests, one existing `asyncio_mode` warning). Required quality gates after normalization: `venv/bin/ruff check app/ main.py tests/` PASS; `venv/bin/ruff format --check app/ main.py tests/` PASS (74 files); `venv/bin/mypy app/ main.py` PASS (38 source files); `venv/bin/python -m pytest --cov=app --cov-report=term-missing tests/` PASS (530 passed, 86.85% coverage, four existing warnings; 75% threshold). Final `git diff --check` and revised-candidate identity/hash inventory are recorded in the external C5 final checkpoint, not embedded here. The prior candidate’s advisory PASS is not transferred automatically: a separate read-only C5 delta review returned PASS with no findings. It confirmed the fixture's actual UUID-to-target comparison and accepted the hand-authored synthetic mutation cases as the C5.3 sensitivity method; this reviewer used the same runtime model, so the review is session-independent but not model-diverse. Native RDD remains not approved; no RDD command, consent, authority operation, commit, push, merge, or deploy was performed.
