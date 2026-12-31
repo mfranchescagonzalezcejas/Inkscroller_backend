@@ -566,6 +566,7 @@ def _parse_aggregate_record(
 
     chapter, chapter_malformed = _label(raw.get("chapter"))
     release_ids, membership_malformed = _release_membership(raw)
+    unavailable_malformed = 0
     raw_count = raw.get("count")
     if (
         isinstance(raw_count, int)
@@ -583,16 +584,16 @@ def _parse_aggregate_record(
     else:
         is_unavailable = None
         if unavailable is not None:
-            membership_malformed += 1
+            unavailable_malformed = 1
 
+    if release_count is not None and release_count != len(release_ids):
+        membership_malformed += 1
     membership_complete = (
         release_count is not None
         and release_count == len(release_ids)
         and len(release_ids) > 0
         and membership_malformed == 0
     )
-    if release_count is not None and release_count != len(release_ids):
-        membership_malformed += 1
     fingerprint = _canonical_json(
         {
             "volume": volume,
@@ -608,7 +609,9 @@ def _parse_aggregate_record(
         release_ids=release_ids,
         release_count=release_count,
         membership_complete=membership_complete,
-        malformed_count=chapter_malformed + membership_malformed,
+        malformed_count=(
+            chapter_malformed + membership_malformed + unavailable_malformed
+        ),
         fingerprint=fingerprint,
     )
 
@@ -1512,27 +1515,74 @@ def _associate_releases(
     by_chapter: dict[str, list[CatalogChapter]] = defaultdict(list)
     by_pair: dict[tuple[str | None, str], list[CatalogChapter]] = defaultdict(list)
     for entry in entries:
-        if entry.chapter is None or entry.identityConfidence not in {
-            "aggregate_bucket",
-            "release_membership",
-        }:
+        if entry.chapter is None:
             continue
         by_chapter[entry.chapter].append(entry)
         by_pair[(entry.volume, entry.chapter)].append(entry)
 
     records, _, _, _ = _collect_records(aggregate_payload)
+    records_by_pair: dict[tuple[str | None, str], list[_AggregateRecord]] = defaultdict(
+        list
+    )
     for record in records:
         aggregate_seen_ids.update(record.release_ids)
+        if record.chapter is None:
+            continue
+        records_by_pair[(record.volume, record.chapter)].append(record)
+
+    blocked_membership_ids: set[str] = set()
+    blocked_catalog_keys: dict[str, set[str]] = defaultdict(set)
+    for record in records:
+        if not record.release_ids:
+            continue
         candidates = (
-            [
-                entry
-                for entry in by_chapter.get(record.chapter, [])
-                if entry.volume == record.volume or record.volume is None
-            ]
+            by_pair.get((record.volume, record.chapter), [])
             if record.chapter is not None
             else []
         )
+        if record.contradictory or not record.membership_complete:
+            blocked_membership_ids.update(record.release_ids)
+            for release_id in record.release_ids:
+                blocked_catalog_keys[release_id].update(
+                    entry.catalogKey for entry in candidates
+                )
+            continue
+
+        if not candidates and record.volume is None and record.chapter is not None:
+            reconciled_candidates: list[CatalogChapter] = []
+            record_ids = set(record.release_ids)
+            for entry in by_chapter.get(record.chapter, []):
+                if (
+                    entry.volume is None
+                    or entry.identityConfidence != "release_membership"
+                ):
+                    continue
+                explicit_records = records_by_pair.get(
+                    (entry.volume, record.chapter), []
+                )
+                explicit_sets = [set(item.release_ids) for item in explicit_records]
+                explicit_union = set().union(*explicit_sets) if explicit_sets else set()
+                all_complete = all(
+                    item.membership_complete for item in explicit_records
+                )
+                disjoint = sum(map(len, explicit_sets)) == len(explicit_union)
+                same_membership = bool(explicit_sets) and all(
+                    membership == explicit_sets[0] for membership in explicit_sets
+                )
+                if (
+                    all_complete
+                    and (disjoint or same_membership)
+                    and record_ids == explicit_union
+                ):
+                    reconciled_candidates.append(entry)
+            candidates = reconciled_candidates
+
         if len(candidates) != 1:
+            blocked_membership_ids.update(record.release_ids)
+            for release_id in record.release_ids:
+                blocked_catalog_keys[release_id].update(
+                    entry.catalogKey for entry in candidates
+                )
             continue
         for release_id in record.release_ids:
             catalogs_by_id[release_id].add(candidates[0].catalogKey)
@@ -1552,18 +1602,26 @@ def _associate_releases(
     internal: dict[str, list[ChapterReleaseOption]] = defaultdict(list)
     external: dict[str, list[ChapterReleaseOption]] = defaultdict(list)
     matched_ids: set[str] = set()
+    associated_catalog_keys: set[str] = set()
     uncertain_catalog_keys: set[str] = set()
     unmatched = 0
     for release_id in conflicted_ids:
         uncertain_catalog_keys.update(catalogs_by_id.get(release_id, set()))
         release = unique_releases[release_id]
-        pair = (release["volume"], release["chapter"])
-        candidates = by_pair.get(pair, []) if release["chapter"] is not None else []
+        chapter = release.get("chapter")
+        volume = release.get("volume")
+        candidates = (
+            by_pair.get((volume, chapter), [])
+            if isinstance(chapter, str) and (volume is None or isinstance(volume, str))
+            else []
+        )
         if len(candidates) == 1:
             uncertain_catalog_keys.add(candidates[0].catalogKey)
     for release_id, release in unique_releases.items():
         catalog_keys = catalogs_by_id.get(release_id, set())
         if len(catalog_keys) > 1:
+            uncertain_catalog_keys.update(catalog_keys)
+            feed_status = "partial"
             unmatched += 1
             continue
         catalog_key = next(iter(catalog_keys), None)
@@ -1583,27 +1641,49 @@ def _associate_releases(
                 unmatched += 1
                 feed_status = "partial"
                 continue
-        if catalog_key is None and release_id not in aggregate_seen_ids:
-            pair = (release["volume"], release["chapter"])
-            candidates = by_pair.get(pair, []) if release["chapter"] is not None else []
-            if len(candidates) == 1 and not release.get(
+        if (
+            catalog_key is None
+            and release_id not in aggregate_seen_ids
+            and release_id not in blocked_membership_ids
+        ):
+            chapter = release.get("chapter")
+            volume = release.get("volume")
+            candidates = (
+                by_pair.get((volume, chapter), [])
+                if isinstance(chapter, str)
+                and (volume is None or isinstance(volume, str))
+                else []
+            )
+            resolved_candidates = [
+                entry
+                for entry in candidates
+                if entry.identityConfidence
+                in {"aggregate_bucket", "release_membership"}
+            ]
+            if len(resolved_candidates) == 1 and not release.get(
                 "associationLabelsMalformed", False
             ):
-                catalog_key = candidates[0].catalogKey
-        if catalog_key is None or release_id in conflicted_ids:
-            if catalog_key is None and release["chapter"] is not None:
+                catalog_key = resolved_candidates[0].catalogKey
+        if (
+            catalog_key is None
+            or release_id in conflicted_ids
+            or release_id in blocked_membership_ids
+        ):
+            if release_id in blocked_membership_ids:
+                feed_status = "partial"
+            uncertain_catalog_keys.update(blocked_catalog_keys.get(release_id, set()))
+            if catalog_key is None and release.get("chapter") is not None:
                 uncertain_catalog_keys.update(
                     entry.catalogKey
                     for entry in by_chapter.get(release["chapter"], [])
-                    if (
-                        release["volume"] is None
-                        or entry.volume is None
-                        or entry.volume == release["volume"]
-                    )
+                    if release.get("volume") is None
+                    or entry.volume is None
+                    or entry.volume == release.get("volume")
                 )
             unmatched += 1
             continue
         matched_ids.add(release_id)
+        associated_catalog_keys.add(catalog_key)
         option_fields = {
             "releaseId": release_id,
             "language": language,
@@ -1640,7 +1720,11 @@ def _associate_releases(
         elif (
             entry.catalogKey not in uncertain_catalog_keys
             and feed_status == "complete"
-            and entry.identityConfidence in {"aggregate_bucket", "release_membership"}
+            and (
+                entry.catalogKey in associated_catalog_keys
+                or entry.identityConfidence
+                in {"aggregate_bucket", "release_membership"}
+            )
         ):
             availability[entry.catalogKey] = ChapterReleaseAvailability(
                 status="unavailable"

@@ -4,9 +4,11 @@ from uuid import NAMESPACE_URL, uuid5
 from unittest.mock import AsyncMock, patch
 
 from app.core.cache import SimpleCache
+from app.models.chapter_catalog import CatalogChapter, ChapterCatalogResponse
 from app.services.chapter_catalog_service import (
     ChapterCatalogService,
     _MAX_CACHE_ENTRY_BYTES,
+    _associate_releases,
     _canonical_json,
     _normalize_release,
 )
@@ -108,7 +110,544 @@ async def _get_catalog(
     return result, client
 
 
+def _release_catalog_keys_by_id(
+    result: ChapterCatalogResponse,
+) -> dict[str, list[str]]:
+    catalog_keys_by_release: dict[str, list[str]] = {}
+    for entry in result.data:
+        availability = entry.releaseAvailability
+        if availability is None:
+            continue
+        options = [*availability.internalReleases, *availability.externalReleases]
+        for option in options:
+            catalog_keys_by_release.setdefault(option.releaseId, []).append(
+                entry.catalogKey
+            )
+    return catalog_keys_by_release
+
+
+def _sanitized_id(name: str) -> str:
+    return str(uuid5(NAMESPACE_URL, f"ink298-sanitized:{name}"))
+
+
+def _membership_record(
+    chapter: str, release_ids: list[str], unavailable: object
+) -> dict:
+    return {
+        "chapter": chapter,
+        "id": release_ids[0],
+        "isUnavailable": unavailable,
+        "others": release_ids[1:],
+        "count": len(release_ids),
+    }
+
+
+def _death_note_membership_fixture(
+    language: str,
+) -> tuple[dict, list[dict], dict[str, tuple[str | None, str]]]:
+    chapters = (
+        [(str(index), "1") for index in range(1, 4)]
+        + [(str(index), "12") for index in range(102, 109)]
+        if language == "es"
+        else [(str(index), "1") for index in range(1, 5)] + [("108", "12")]
+    )
+    missing_volume: dict[str, dict] = {}
+    explicit_volumes: dict[str, dict[str, dict]] = {"1": {}, "12": {}}
+    releases: list[dict] = []
+    expected_release_pairs: dict[str, tuple[str | None, str]] = {}
+    for chapter, explicit_volume in chapters:
+        release_id = _sanitized_id(f"death-note-{language}-release-{chapter}")
+        missing_volume[chapter] = _membership_record(chapter, [release_id], False)
+        expected_release_pairs[release_id] = (None, chapter)
+        other_id = _sanitized_id(
+            f"death-note-{language}-volume-{explicit_volume}-{chapter}"
+        )
+        explicit_volumes[explicit_volume][chapter] = _membership_record(
+            chapter, [other_id], False
+        )
+        releases.append(
+            _release(
+                release_id,
+                chapter=chapter,
+                external_url=f"https://publisher.example/death-note/{language}/{chapter}",
+                language=language,
+            )
+        )
+    volumes = {"none": _volume("none", missing_volume)}
+    volumes.update(
+        {
+            label: _volume(label, bucket_chapters)
+            for label, bucket_chapters in explicit_volumes.items()
+        }
+    )
+    return _payload(volumes), releases, expected_release_pairs
+
+
+def _solo_leveling_membership_fixture() -> tuple[dict, list[dict]]:
+    release_counts = (41, 42, 35, 30, 25, 25, 22, 23, 21, 20, 17, 15, 14, 14, 14, 14)
+    unavailable_values = (
+        True,
+        True,
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+        True,
+        True,
+    )
+    releases_per_chapter = (3, 3, 3, 3, *(1 for _ in range(12)))
+    explicit_chapters: dict[str, dict] = {}
+    missing_chapters: dict[str, dict] = {}
+    releases: list[dict] = []
+    for chapter_number, (aggregate_count, unavailable, release_count) in enumerate(
+        zip(release_counts, unavailable_values, releases_per_chapter, strict=True)
+    ):
+        chapter = str(chapter_number)
+        feed_ids = [
+            _sanitized_id(f"solo-leveling-en-feed-{chapter}-{index}")
+            for index in range(release_count)
+        ]
+        filler_ids = [
+            _sanitized_id(f"solo-leveling-aggregate-{chapter}-{index}")
+            for index in range(aggregate_count - len(feed_ids))
+        ]
+        explicit_chapters[chapter] = _membership_record(
+            chapter, [*feed_ids, *filler_ids], unavailable
+        )
+        if chapter_number > 0:
+            missing_id = _sanitized_id(f"solo-leveling-missing-volume-{chapter}")
+            missing_chapters[chapter] = _membership_record(chapter, [missing_id], False)
+        releases.extend(
+            _release(
+                release_id,
+                volume="1",
+                chapter=chapter,
+                external_url=f"https://publisher.example/solo-leveling/{chapter}/{index}",
+                language="en",
+            )
+            for index, release_id in enumerate(feed_ids)
+        )
+    return (
+        _payload(
+            {
+                "none": _volume("none", missing_chapters),
+                "1": _volume("1", explicit_chapters),
+            }
+        ),
+        releases,
+    )
+
+
 class TestChapterCatalogNormalization(unittest.IsolatedAsyncioTestCase):
+    def _assert_exact_release_catalog_keys(
+        self,
+        actual: dict[str, list[str]],
+        expected: dict[str, str],
+    ) -> None:
+        self.assertEqual(set(actual), set(expected))
+        for release_id, expected_catalog_key in expected.items():
+            self.assertEqual(actual[release_id], [expected_catalog_key])
+
+    async def test_sanitized_evidence_targets_associate_ambiguous_membership(
+        self,
+    ) -> None:
+        catalog_keys_by_language: dict[
+            str, dict[tuple[str | None, str | None], str]
+        ] = {}
+        fixtures = (
+            ("death-note-es", 10, "es"),
+            ("death-note-en", 5, "en"),
+            ("solo-leveling-en", 24, "en"),
+        )
+        for fixture_name, expected_count, language in fixtures:
+            with self.subTest(fixture=fixture_name):
+                if fixture_name == "solo-leveling-en":
+                    aggregate, releases = _solo_leveling_membership_fixture()
+                    expected_release_pairs: dict[str, tuple[str | None, str]] = {}
+                else:
+                    aggregate, releases, expected_release_pairs = (
+                        _death_note_membership_fixture(language)
+                    )
+                result, _ = await _get_catalog(
+                    aggregate, language=language, releases=releases
+                )
+
+                self.assertEqual(
+                    result.availabilityCoverage.matchedReleaseCount,
+                    expected_count,
+                )
+                self.assertEqual(
+                    sum(
+                        len(entry.releaseAvailability.internalReleases)
+                        + len(entry.releaseAvailability.externalReleases)
+                        for entry in result.data
+                    ),
+                    expected_count,
+                )
+                if fixture_name.startswith("death-note"):
+                    catalog_by_pair = {
+                        (entry.volume, entry.chapter): entry for entry in result.data
+                    }
+                    catalog_by_key = {entry.catalogKey: entry for entry in result.data}
+                    self.assertEqual(len(catalog_by_pair), len(result.data))
+                    self.assertEqual(len(catalog_by_key), len(result.data))
+                    expected_catalog_keys = {
+                        release_id: catalog_by_pair[pair].catalogKey
+                        for release_id, pair in expected_release_pairs.items()
+                    }
+                    actual_catalog_keys = _release_catalog_keys_by_id(result)
+                    self._assert_exact_release_catalog_keys(
+                        actual_catalog_keys, expected_catalog_keys
+                    )
+                    for release_id, expected_pair in expected_release_pairs.items():
+                        actual_catalog_key = actual_catalog_keys[release_id][0]
+                        actual_entry = catalog_by_key[actual_catalog_key]
+                        self.assertEqual(
+                            (actual_entry.volume, actual_entry.chapter), expected_pair
+                        )
+                    catalog_keys_by_language[language] = {
+                        pair: entry.catalogKey
+                        for pair, entry in catalog_by_pair.items()
+                    }
+                    self.assertTrue(
+                        all(
+                            entry.identityConfidence == "ambiguous"
+                            for entry in result.data
+                        )
+                    )
+                    self.assertEqual(
+                        result.provisionalCatalogEntryCount, expected_count * 2
+                    )
+                    chapters = (
+                        [str(index) for index in range(1, 4)]
+                        + [str(index) for index in range(102, 109)]
+                        if language == "es"
+                        else ["1", "2", "3", "4", "108"]
+                    )
+                    expected_pairs = {(None, chapter) for chapter in chapters} | {
+                        ("1" if int(chapter) <= 4 else "12", chapter)
+                        for chapter in chapters
+                    }
+                    self.assertEqual(
+                        {(entry.volume, entry.chapter) for entry in result.data},
+                        expected_pairs,
+                    )
+                else:
+                    chapter_zero = [
+                        entry
+                        for entry in result.data
+                        if entry.volume == "1" and entry.chapter == "0"
+                    ]
+                    self.assertEqual(len(chapter_zero), 1)
+                    self.assertEqual(chapter_zero[0].releaseCount, 41)
+                    self.assertIs(chapter_zero[0].isUnavailable, True)
+                    self.assertEqual(
+                        len(chapter_zero[0].releaseAvailability.externalReleases), 3
+                    )
+                    self.assertEqual(result.provisionalCatalogEntryCount, 31)
+                    self.assertTrue(
+                        all(
+                            entry.identityConfidence == "ambiguous"
+                            for entry in result.data
+                            if entry.chapter != "0"
+                        )
+                    )
+                    volume_one = {
+                        entry.chapter: entry
+                        for entry in result.data
+                        if entry.volume == "1"
+                    }
+                    self.assertEqual(
+                        tuple(
+                            volume_one[str(index)].releaseCount for index in range(16)
+                        ),
+                        (
+                            41,
+                            42,
+                            35,
+                            30,
+                            25,
+                            25,
+                            22,
+                            23,
+                            21,
+                            20,
+                            17,
+                            15,
+                            14,
+                            14,
+                            14,
+                            14,
+                        ),
+                    )
+                    self.assertEqual(
+                        tuple(
+                            len(
+                                volume_one[
+                                    str(index)
+                                ].releaseAvailability.externalReleases
+                            )
+                            for index in range(16)
+                        ),
+                        (3, 3, 3, 3, *(1 for _ in range(12))),
+                    )
+
+        expected_shared_pairs = {
+            (None, "1"),
+            (None, "2"),
+            (None, "3"),
+            (None, "108"),
+            ("1", "1"),
+            ("1", "2"),
+            ("1", "3"),
+            ("12", "108"),
+        }
+        spanish_keys = catalog_keys_by_language["es"]
+        english_keys = catalog_keys_by_language["en"]
+        self.assertEqual(set(spanish_keys) & set(english_keys), expected_shared_pairs)
+        for pair in expected_shared_pairs:
+            self.assertEqual(spanish_keys[pair], english_keys[pair])
+
+    def test_exact_release_assertions_reject_association_mutations(self) -> None:
+        expected = {
+            "release-es-1": "catalog-missing-volume-1",
+            "release-es-2": "catalog-missing-volume-2",
+        }
+        correct = {
+            "release-es-1": ["catalog-missing-volume-1"],
+            "release-es-2": ["catalog-missing-volume-2"],
+        }
+        self._assert_exact_release_catalog_keys(correct, expected)
+
+        mutations = (
+            (
+                "swapped releases",
+                {
+                    "release-es-1": ["catalog-missing-volume-2"],
+                    "release-es-2": ["catalog-missing-volume-1"],
+                },
+            ),
+            (
+                "duplicate UUID",
+                {
+                    "release-es-1": [
+                        "catalog-missing-volume-1",
+                        "catalog-missing-volume-1",
+                    ],
+                    "release-es-2": ["catalog-missing-volume-2"],
+                },
+            ),
+            (
+                "wrong volume or chapter",
+                {
+                    "release-es-1": ["catalog-volume-1-chapter-1"],
+                    "release-es-2": ["catalog-missing-volume-2"],
+                },
+            ),
+            (
+                "omitted release",
+                {"release-es-2": ["catalog-missing-volume-2"]},
+            ),
+            (
+                "unexpected release",
+                {
+                    "release-es-1": ["catalog-missing-volume-1"],
+                    "release-es-2": ["catalog-missing-volume-2"],
+                    "release-es-extra": ["catalog-missing-volume-3"],
+                },
+            ),
+        )
+        for mutation_name, mutated in mutations:
+            with self.subTest(mutation=mutation_name):
+                with self.assertRaises(AssertionError):
+                    self._assert_exact_release_catalog_keys(mutated, expected)
+
+    async def test_missing_volume_reconciliation_uses_chapter_index(self) -> None:
+        release_id = _sanitized_id("large-reconciliation-shared")
+        chapter = "1"
+        shared_record = _membership_record(chapter, [release_id], False)
+        aggregate = _payload(
+            {
+                "none": _volume("none", {chapter: shared_record}),
+                "1": _volume("1", {chapter: shared_record}),
+            }
+        )
+        target = CatalogChapter(
+            catalogKey="reconciled-key",
+            volume="1",
+            chapter=chapter,
+            identityConfidence="release_membership",
+        )
+        unrelated = [
+            CatalogChapter(
+                catalogKey=f"unrelated-{index}",
+                volume=str(index + 2),
+                chapter=str(index),
+                identityConfidence="aggregate_bucket",
+            )
+            for index in range(250)
+        ]
+
+        class CountingEntries(tuple):
+            iteration_count = 0
+
+            def __iter__(self):
+                type(self).iteration_count += 1
+                return super().__iter__()
+
+        entries = CountingEntries((target, *unrelated))
+        CountingEntries.iteration_count = 0
+        release = {
+            "id": release_id,
+            "volume": None,
+            "chapter": chapter,
+            "pages": 0,
+            "internalEligible": True,
+            "externalUrl": "https://publisher.example/reconciled",
+            "associationLabelsMalformed": False,
+            "scanlationGroupId": None,
+            "scanlationGroupName": None,
+        }
+
+        availability, coverage = _associate_releases(
+            entries, aggregate, [release], "en", "complete", 0, 1
+        )
+
+        self.assertEqual(availability["reconciled-key"].status, "available")
+        self.assertEqual(coverage.matchedReleaseCount, 1)
+        self.assertEqual(CountingEntries.iteration_count, 3)
+
+    async def test_uuid_conflict_includes_ambiguous_final_catalog_entry(self) -> None:
+        shared_id = str(uuid5(NAMESPACE_URL, "resolved-and-ambiguous-conflict"))
+        payload = _payload(
+            {
+                "1": _volume("1", {"1": _chapter("1", "1", "resolved-conflict")}),
+                "2": _volume("2", {"2": _chapter("2", "2", "ambiguous-conflict")}),
+            }
+        )
+        resolved = CatalogChapter(
+            catalogKey="resolved-key",
+            volume="1",
+            chapter="1",
+            identityConfidence="aggregate_bucket",
+        )
+        ambiguous = CatalogChapter(
+            catalogKey="ambiguous-key",
+            volume="2",
+            chapter="2",
+            identityConfidence="ambiguous",
+        )
+        payload["volumes"]["1"]["chapters"]["1"]["id"] = shared_id
+        payload["volumes"]["2"]["chapters"]["2"]["id"] = shared_id
+        normalized = {
+            "id": shared_id,
+            "volume": "1",
+            "chapter": "1",
+            "pages": 5,
+            "internalEligible": True,
+            "externalUrl": None,
+            "associationLabelsMalformed": False,
+            "scanlationGroupId": None,
+            "scanlationGroupName": None,
+        }
+
+        availability, coverage = _associate_releases(
+            (resolved, ambiguous), payload, [normalized], "en", "complete", 0, 1
+        )
+
+        self.assertNotEqual(availability["resolved-key"].status, "available")
+        self.assertNotEqual(availability["ambiguous-key"].status, "available")
+        self.assertEqual(coverage.status, "partial")
+        self.assertEqual(coverage.matchedReleaseCount, 0)
+        self.assertEqual(coverage.unmatchedReleaseCount, 1)
+
+    async def test_associated_release_without_readable_option_is_not_available(
+        self,
+    ) -> None:
+        release_id = str(uuid5(NAMESPACE_URL, "associated-not-readable"))
+        payload = _payload(
+            {"1": _volume("1", [_chapter("1", "1", "associated-not-readable")])}
+        )
+        result, _ = await _get_catalog(
+            payload,
+            language="en",
+            releases=[_release(release_id, volume="1", pages=0, language="en")],
+        )
+
+        self.assertEqual(result.availabilityCoverage.matchedReleaseCount, 1)
+        self.assertEqual(result.data[0].releaseAvailability.status, "unavailable")
+        self.assertEqual(result.data[0].releaseAvailability.internalReleases, [])
+        self.assertEqual(result.data[0].releaseAvailability.externalReleases, [])
+
+    async def test_ambiguous_associated_unreadable_release_needs_complete_feed(
+        self,
+    ) -> None:
+        release_id = _sanitized_id("ambiguous-associated-unreadable")
+        aggregate = _payload(
+            {
+                "none": _volume(
+                    "none",
+                    {"1": _membership_record("1", [_sanitized_id("other")], False)},
+                ),
+                "1": _volume("1", {"1": _membership_record("1", [release_id], False)}),
+            }
+        )
+        release = _release(release_id, volume="1", pages=0, language="en")
+
+        complete, _ = await _get_catalog(aggregate, language="en", releases=[release])
+        partial, _ = await _get_catalog(
+            aggregate, language="en", releases=[release], feed_total=101
+        )
+
+        ambiguous_entry = next(
+            item for item in complete.data if item.volume == "1" and item.chapter == "1"
+        )
+        partial_entry = next(
+            item for item in partial.data if item.volume == "1" and item.chapter == "1"
+        )
+        self.assertEqual(ambiguous_entry.identityConfidence, "ambiguous")
+        self.assertEqual(complete.availabilityCoverage.matchedReleaseCount, 1)
+        self.assertEqual(ambiguous_entry.releaseAvailability.status, "unavailable")
+        self.assertEqual(partial.availabilityCoverage.status, "partial")
+        self.assertEqual(partial.availabilityCoverage.matchedReleaseCount, 1)
+        self.assertEqual(partial_entry.releaseAvailability.status, "unknown")
+
+    async def test_malformed_aggregate_availability_does_not_invalidate_exact_membership(
+        self,
+    ) -> None:
+        release_id = _sanitized_id("malformed-aggregate-availability")
+        aggregate = _payload(
+            {
+                "1": _volume(
+                    "1",
+                    {"1": _membership_record("1", [release_id], "not-a-boolean")},
+                )
+            }
+        )
+        release = _release(
+            release_id,
+            volume="1",
+            pages=0,
+            external_url="https://publisher.example/known-membership",
+            language="en",
+        )
+
+        result, _ = await _get_catalog(aggregate, language="en", releases=[release])
+
+        self.assertEqual(result.coverage.status, "partial")
+        self.assertEqual(result.availabilityCoverage.matchedReleaseCount, 1)
+        self.assertEqual(result.data[0].identityConfidence, "ambiguous")
+        self.assertEqual(result.data[0].releaseAvailability.status, "available")
+        self.assertEqual(len(result.data[0].releaseAvailability.externalReleases), 1)
+
     async def test_language_absence_preserves_global_catalog_and_skips_release_feed(
         self,
     ):
