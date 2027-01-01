@@ -18,3 +18,4 @@ class HomeChapter(BaseModel):
     publishAt: datetime | None = None
     readable: bool
     external: bool
+    contentRating: str | None = None
