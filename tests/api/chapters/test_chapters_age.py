@@ -17,9 +17,11 @@ from app.core.dependencies import (
     get_chapter_pages_service,
     get_chapter_service,
     get_manga_service,
+    get_latest_chapters_policy,
     get_user_age,
     get_user_language,
 )
+from app.services.latest_chapters_policy import LatestChaptersPolicy
 from fastapi.testclient import TestClient
 from tests.api.helpers import create_hermetic_test_app
 
@@ -93,6 +95,7 @@ class FakeChapterService:
         self._chapters = chapters or []
         self._chapter_manga_map: dict[str, str] = {}
         self.latest_user_age: int | None = None
+        self.latest_effective_content_ratings: frozenset[str] | None = None
 
     def set_chapter_manga_map(self, mapping: dict[str, str]):
         self._chapter_manga_map = mapping
@@ -112,9 +115,15 @@ class FakeChapterService:
         return self._chapter_manga_map.get(chapter_id)
 
     async def get_latest_home_chapters(
-        self, language: str = "en", limit: int = 10, user_age: int | None = None
+        self,
+        language: str = "en",
+        limit: int = 10,
+        user_age: int | None = None,
+        effective_content_ratings: frozenset[str] | None = None,
+        policy_scope: str | None = None,
     ) -> list[dict]:
         self.latest_user_age = user_age
+        self.latest_effective_content_ratings = effective_content_ratings
         return []
 
 
@@ -135,13 +144,20 @@ class TestLatestHomeChaptersAgeRestriction(unittest.TestCase):
     def test_latest_chapters_passes_user_age_to_service(self):
         chapter_service = FakeChapterService()
         self.app.dependency_overrides[get_chapter_service] = lambda: chapter_service
-        self.app.dependency_overrides[get_user_age] = lambda: 12
+        self.app.dependency_overrides[get_latest_chapters_policy] = lambda: (
+            LatestChaptersPolicy(
+                user_age=12,
+                eligibility="under-16",
+                allowed_content_ratings=frozenset({"safe"}),
+            )
+        )
 
         with TestClient(self.app) as client:
             response = client.get("/chapters/latest")
 
         self.assertEqual(response.status_code, 200)
         self.assertEqual(chapter_service.latest_user_age, 12)
+        self.assertEqual(chapter_service.latest_effective_content_ratings, {"safe"})
 
 
 class TestChaptersAgeRestriction(unittest.TestCase):

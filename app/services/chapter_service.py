@@ -1,8 +1,11 @@
 """Service for fetching and caching MangaDex chapter data."""
 
+import hashlib
+import json
+from collections.abc import Iterable
 from datetime import UTC, datetime
 
-from app.core.age import can_access_content, can_access_demographic
+from app.core.age import CONTENT_AGE_LIMITS, can_access_content, can_access_demographic
 from app.core.cache import SimpleCache
 from app.services.chapter_mapper import map_mangadex_chapter
 from app.services.manga_mapper import COVER_BASE_URL
@@ -123,10 +126,41 @@ class ChapterService:
         language: str = "en",
         limit: int = 10,
         user_age: int | None = None,
+        effective_content_ratings: Iterable[str] | None = None,
+        policy_scope: str | None = None,
     ) -> list[dict]:
         """Return the latest chapters for the home feed, deduplicated (max 2 per manga)."""
-        age_key = "none" if user_age is None else str(user_age)
-        cache_key = f"chapters:latest:home:v4:{language}:{limit}:age:{age_key}"
+        if effective_content_ratings is None:
+            allowed_ratings = frozenset(
+                rating
+                for rating in CONTENT_AGE_LIMITS
+                if can_access_content(rating, user_age)
+            )
+            resolved_scope = f"age-only:{self._age_tier(user_age)}"
+        else:
+            allowed_ratings = frozenset(
+                rating
+                for rating in effective_content_ratings
+                if isinstance(rating, str) and rating in CONTENT_AGE_LIMITS
+            )
+            if not allowed_ratings:
+                allowed_ratings = frozenset({"safe"})
+            resolved_scope = policy_scope or "resolved-policy"
+
+        cache_dimensions = {
+            "version": "home-latest-policy-v5",
+            "language": language,
+            "limit": limit,
+            "age_tier": self._age_tier(user_age),
+            "policy_scope": resolved_scope,
+            "ratings": sorted(allowed_ratings),
+        }
+        cache_digest = hashlib.sha256(
+            json.dumps(cache_dimensions, sort_keys=True, separators=(",", ":")).encode(
+                "utf-8"
+            )
+        ).hexdigest()
+        cache_key = f"chapters:latest:home:v5:{cache_digest}"
         cached = self._cache.get(cache_key)
         if cached is not None:
             return cached
@@ -173,12 +207,22 @@ class ChapterService:
 
         manga_map: dict[str, dict] = {}
         for manga in manga_items:
+            if not isinstance(manga, dict):
+                continue
             manga_id = manga.get("id")
-            attributes = manga.get("attributes", {})
+            attributes = manga.get("attributes")
+            if not isinstance(attributes, dict):
+                continue
             demographic = attributes.get("publicationDemographic")
             if demographic == "none":
                 demographic = None
             content_rating = attributes.get("contentRating")
+            if (
+                not isinstance(content_rating, str)
+                or content_rating not in CONTENT_AGE_LIMITS
+                or content_rating not in allowed_ratings
+            ):
+                continue
             if not (
                 can_access_demographic(demographic, user_age, content_rating)
                 and can_access_content(content_rating, user_age)
@@ -203,6 +247,7 @@ class ChapterService:
                 manga_map[manga_id] = {
                     "title": title,
                     "coverUrl": cover_url,
+                    "contentRating": content_rating,
                 }
 
         raw_result: list[dict] = []
@@ -226,6 +271,7 @@ class ChapterService:
                     "mangaId": manga_id,
                     "mangaTitle": manga_info["title"],
                     "mangaCoverUrl": manga_info["coverUrl"],
+                    "contentRating": manga_info["contentRating"],
                     "chapterNumber": chapter_base.get("number"),
                     "chapterTitle": chapter_base.get("title"),
                     "scanlation_group": chapter_base.get("scanlation_group"),
@@ -257,6 +303,17 @@ class ChapterService:
 
         self._cache.set(cache_key, deduped)
         return deduped
+
+    @staticmethod
+    def _age_tier(user_age: int | None) -> str:
+        """Return only a non-identifying tier used by demographic authorization."""
+        if user_age is None:
+            return "unknown"
+        if user_age < 16:
+            return "under-16"
+        if user_age < 18:
+            return "16-17"
+        return "adult"
 
 
 def _chapter_publish_at(item: dict) -> datetime | None:

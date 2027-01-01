@@ -14,6 +14,7 @@ from app.core.dependencies import (
     get_manga_service,
     get_user_age,
     get_user_language,
+    get_latest_chapters_policy,
 )
 from app.models.chapter_catalog import (
     ChapterCatalogResponse,
@@ -27,6 +28,7 @@ from app.services.chapter_catalog_service import (
     RelatedMangaSourceAccessError,
 )
 from app.services.chapter_service import ChapterService
+from app.services.latest_chapters_policy import LatestChaptersPolicy
 from app.services.manga_service import MangaService
 
 router = APIRouter(prefix="/chapters", tags=["Chapters"])
@@ -37,13 +39,17 @@ async def get_latest_home_chapters(
     limit: int = 10,
     lang: str = "en",
     chapter_service: ChapterService = Depends(get_chapter_service),
-    user_age: int | None = Depends(get_user_age),
+    policy: LatestChaptersPolicy = Depends(get_latest_chapters_policy),
 ) -> list[HomeChapter]:
     """Return the latest chapters across all manga for the home feed."""
     return cast(
         "list[HomeChapter]",
         await chapter_service.get_latest_home_chapters(
-            language=lang, limit=limit, user_age=user_age
+            language=lang,
+            limit=limit,
+            user_age=policy.user_age,
+            effective_content_ratings=policy.allowed_content_ratings,
+            policy_scope=policy.cache_scope,
         ),
     )
 

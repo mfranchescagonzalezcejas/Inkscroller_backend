@@ -15,6 +15,10 @@ from app.services.chapter_pages_service import ChapterPagesService
 from app.services.chapter_catalog_service import ChapterCatalogService
 from app.services.chapter_service import ChapterService
 from app.services.manga_service import MangaService
+from app.services.latest_chapters_policy import (
+    LatestChaptersPolicy,
+    LatestChaptersPolicyResolver,
+)
 from app.services.tag_service import TagService
 from app.services.user_service import UserService
 from app.sources.jikan_client import JikanClient
@@ -163,6 +167,14 @@ async def get_current_user_optional(
         return await verify_firebase_token(credentials.credentials)
     except AuthenticationError:
         return None
+
+
+async def get_latest_chapters_policy(
+    user: FirebaseTokenPayload | None = Depends(get_current_user_optional),
+    db: DatabaseAdapter = Depends(get_db),
+) -> LatestChaptersPolicy:
+    """Resolve Latest Chapters policy without invoking bootstrap dependencies."""
+    return await LatestChaptersPolicyResolver(db).resolve(user)
 
 
 async def get_user_age(
